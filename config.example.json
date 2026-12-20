@@ -1,0 +1,19 @@
+{
+  "service_name": "llama-router.service",
+  "ini_path": "~/.config/llama-routers/models.ini",
+  "router_host": "127.0.0.1",
+  "router_port": 18081,
+  "sandbox_port": 18099,
+  "binaries": {
+    "betelgeuse": "~/betelgeuse/build/bin/bel-server",
+    "stock": "~/llama.cpp/build/bin/llama-server"
+  },
+  "models": {
+    "default-model": {
+      "label": "My MoE Model (GGUF)",
+      "model": "~/models/my-model-00001-of-00002.gguf",
+      "lora": "",
+      "mmproj": ""
+    }
+  }
+}

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+config.local.json
+tuned_tiers.json
+sweep_results.json
+sweep_results.csv
+lab_results.json
+control_state.json
+snapshots/
+*.bak*
