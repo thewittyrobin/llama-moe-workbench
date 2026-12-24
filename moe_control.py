@@ -373,22 +373,48 @@ def resolve_plan(req, live_gpus=None):
     split_parts = hw.compute_initial_split(gpus, topo["order"]) if len(topo["order"]) >= 2 else []
     mmproj_dev_win = None
 
+    tuned_win = None
     if TUNED_PATH.exists():
         try:
-            win = json.loads(TUNED_PATH.read_text(encoding="utf-8")).get(f"{model_id}:{ctx}", {}).get("config")
-            if win:
-                ncmoe = int(win.get("ncmoe", ncmoe))
-                cache = int(win.get("cache", cache)) if (req.get("moe_cache", True) and caps["moe_cache"]) else 0
-                pub = int(win.get("pub", pub)) if caps["prefill_ubatch"] else 0
-                kv_k = win.get("kv", kv_k)
-                kv_v = win.get("kv_v", kv_v)
-                kv_host = int(win.get("kv_host_mib", kv_host))
-                load_mode = win.get("load_mode", load_mode)
-                mmproj_dev_win = win.get("mmproj_dev")
-                if win.get("split_parts"):
-                    split_parts = win["split_parts"]
+            tdict = json.loads(TUNED_PATH.read_text(encoding="utf-8"))
+            keys_to_try = [f"{model_id}:{ctx}"]
+            for cm in wiz.load_catalog().get("models", []):
+                if cm["id"] == model_id:
+                    for al in (cm.get("aliases") or []):
+                        keys_to_try.append(f"{al}:{ctx}")
+            for tk in keys_to_try:
+                cand = (tdict.get(tk) or {}).get("config")
+                if cand:
+                    tuned_win = cand
+                    break
+            if tuned_win:
+                ncmoe = int(tuned_win.get("ncmoe", ncmoe))
+                cache = int(tuned_win.get("cache", cache)) if (req.get("moe_cache", True) and caps["moe_cache"]) else 0
+                pub = int(tuned_win.get("pub", pub)) if caps["prefill_ubatch"] else 0
+                kv_k = tuned_win.get("kv", kv_k)
+                kv_v = tuned_win.get("kv_v", kv_v)
+                kv_host = int(tuned_win.get("kv_host_mib", kv_host))
+                load_mode = tuned_win.get("load_mode", load_mode)
+                mmproj_dev_win = tuned_win.get("mmproj_dev")
+                if tuned_win.get("split_parts"):
+                    split_parts = [float(x) for x in tuned_win["split_parts"]]
+                elif tuned_win.get("g0") is not None and not use_host_kv:
+                    g0 = float(tuned_win["g0"])
+                    topo_w = tuned_win.get("topology", "")
+                    split_parts = [round(19.0 - g0, 2), round(g0, 2)] if topo_w == "dual_rev" else [round(g0, 2), round(19.0 - g0, 2)]
                 if use_mtp and pub > batch:
                     batch = pub
+        except Exception:
+            pass
+
+    # NVML-offline fallback: preserve existing CUDA_VISIBLE_DEVICES from systemd unit so we NEVER drop to --split-mode none!
+    cuda_env_override = ""
+    if not gpus and use_systemd() and SERVICE_PATH.exists():
+        try:
+            stxt = SERVICE_PATH.read_text(encoding="utf-8", errors="ignore")
+            cm = re.search(r'^Environment="?CUDA_VISIBLE_DEVICES=([^"\s]+)"?', stxt, re.M)
+            if cm:
+                cuda_env_override = cm.group(1)
         except Exception:
             pass
 
@@ -400,7 +426,7 @@ def resolve_plan(req, live_gpus=None):
             mmproj_dev = "CPU"
         elif vision_mode.startswith("CUDA"):
             mmproj_dev = vision_mode
-        elif mmproj_dev_win:
+        elif mmproj_dev_win and (gpus or cuda_env_override):
             mmproj_dev = mmproj_dev_win
         elif use_host_kv and len(gpus) >= 2 and caps["mmproj_device"]:
             mmproj_dev = "CUDA1"
@@ -416,7 +442,9 @@ def resolve_plan(req, live_gpus=None):
         else:
             mmproj_dev = "CPU"
 
-    cuda_env = topos["multi_best_first"]["cuda_env"] if (mmproj_dev == "CUDA1" and "multi_best_first" in topos) else topo["cuda_env"]
+    cuda_env = cuda_env_override or (topos["multi_best_first"]["cuda_env"] if (mmproj_dev == "CUDA1" and "multi_best_first" in topos) else topo["cuda_env"])
+    if not mmproj_dev_win and vision_mode == "auto" and not gpus and mmproj_path:
+        mmproj_dev = "CPU"
     ot_expr, entropy_ot = hw.build_override_tensor(ncmoe, model_path, md.get("high_entropy_layers"))
 
     return {
@@ -1594,7 +1622,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="flex-between" style="margin-bottom:10px">
         <h2 style="margin:0">Benchmark Landscape &amp; Results <span class="qtip" data-tip="Visual point chart of every tested model on your hardware. Hover any dot for speed, VRAM, swap, KV, and intelligence/Hugging Face metrics — click a dot to load that exact config.">?</span></h2>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button onclick="fetchHfMetrics()" id="btn-hf-fetch" data-tip="Fetch live downloads, likes, license, and published benchmark scores (MMLU-Pro, GPQA, SWE-bench, LiveCodeBench, IFEval, etc.) from Hugging Face model cards.">↻ Fetch HF Metrics</button>
+          <span class="pill" style="font-size:11px;border-color:#3b588f;color:#9bc0ff" data-tip="Offline by default: this app makes zero background internet requests. It only connects to huggingface.co when you explicitly click Fetch HF Metrics.">🔒 Offline by default · Manual Internet Fetch</span>
+          <button onclick="fetchHfMetrics()" id="btn-hf-fetch" data-tip="Uses the internet (huggingface.co ONLY when clicked) to fetch live downloads, likes, license, and published model-card benchmarks (MMLU-Pro, GPQA, SWE-bench, LiveCodeBench, IFEval).">🌐 Fetch HF Metrics</button>
           <button onclick="loadBenchmarks()">↻ Refresh</button>
           <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button>⬇ CSV</button></a>
           <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button>⬇ JSON</button></a>
@@ -1636,6 +1665,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="bchart-sel" id="bchart-sel"></div>
       </div>
 
+      <div id="bench-run-bar" class="warn-banner" style="margin:0 0 10px;display:none"><div id="bench-run-phase"></div><div class="log-box" id="bench-run-log" style="margin-top:6px;height:120px"></div></div>
       <div class="easy-only">
         <div class="mcard-grid" id="res-quick"></div>
       </div>
@@ -2166,6 +2196,30 @@ function toggleBenchLabels(){
   if(b){ b.textContent = 'Labels: ' + (_bShowLabels?'ON':'OFF'); b.classList.toggle('active', _bShowLabels); }
   renderBenchChart();
 }
+
+async function runTargetedTest(modelId, ctx){
+  if(!confirm(`Run live benchmark test for ${modelId} @ ${Math.round(ctx/1024)}K?\n\nHeads up: this uses high GPU VRAM/compute for ~5–10 minutes on a temporary test port (:18099). Make sure no heavy job is running on the GPUs first.`)) return;
+  const r = await api('/api/benchmarks/run-test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model_id: modelId, ctx})});
+  if(!r.ok){ alert(r.error || 'Could not start test'); return; }
+  pollBenchRun();
+}
+async function pollBenchRun(){
+  try{
+    const s = await api('/api/benchmarks/run-status');
+    const bar = document.getElementById('bench-run-bar');
+    if(s.busy || (s.logs && s.logs.length)){
+      bar.style.display = 'block';
+      document.getElementById('bench-run-phase').textContent = s.phase;
+      updatePaneText(document.getElementById('bench-run-log'), (s.logs||[]).join('\n'));
+    }
+    if(s.busy){
+      setTimeout(pollBenchRun, 1500);
+    } else if(s.last_ok === true){
+      loadBenchmarks();
+    }
+  }catch(e){}
+}
+
 async function fetchHfMetrics(){
   const b = document.getElementById('btn-hf-fetch');
   if(b){ b.disabled = true; b.textContent = 'Fetching HF...'; }
@@ -2369,12 +2423,17 @@ async function loadBenchmarks(){
       <div class="hint" style="margin:6px 0">Best Window: <strong>${(x.best_ctx/1024).toFixed(0)}K</strong> (${esc(x.kv)}) · Rating: <strong>${esc(x.rating)}</strong>${x.intel_index!=null?' · Intel <strong>'+x.intel_index+'</strong>':''}</div>
       <div style="font-size:12.5px">Reading: <strong>${esc(x.reading)}</strong> · Typing: <strong>${esc(x.typing)}</strong>${x.deep_typing?' (deep: '+esc(x.deep_typing)+')':''}</div>
       <div class="hint">Vision: ${esc(x.vision)} · MTP: ${x.mtp?'ON':'OFF'}${(x.hf&&x.hf.downloads)?' · HF '+x.hf.downloads.toLocaleString()+' dl':''}</div>
-      <button class="primary" style="width:100%;margin-top:8px" onclick="selectFromBench('${esc(x.model_id)}', ${x.best_ctx})">Use This Model</button>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        ${(x.untested || x.reading==='Untested' || x.typing==='Untested')
+          ? `<button class="primary" style="flex:1" onclick="runTargetedTest('${esc(x.model_id)}', ${x.best_ctx})" data-tip="Runs moe_sweeper.py for this exact model & context on your GPUs (temporarily uses high GPU/VRAM/CPU).">▶ Run Test</button>`
+          : `<button class="primary" style="flex:1" onclick="selectFromBench('${esc(x.model_id)}', ${x.best_ctx})">Use This Model</button>
+             <button onclick="runTargetedTest('${esc(x.model_id)}', ${x.best_ctx})" title="Re-run benchmark test">↻</button>`}
+      </div>
     </div>`).join('');
   }
   const tb = document.querySelector('#res-table tbody');
   tb.innerHTML = (r.extensive||[]).map(x => `<tr>
-    <td>${esc(x.display_name || x.model_id)}</td><td>${(x.ctx/1024).toFixed(0)}K</td><td>${x.intel_index??'-'}</td><td><strong>${x.pp_tps||'-'}</strong></td><td><strong>${x.dec_tps||'-'}</strong></td>
+    <td>${esc(x.display_name || x.model_id)}</td><td>${(x.ctx/1024).toFixed(0)}K</td><td>${x.intel_index??'-'}</td><td>${x.pp_tps?'<strong>'+x.pp_tps+'</strong>':`<button style="padding:2px 7px;font-size:11px" onclick="runTargetedTest('${esc(x.model_id)}', ${x.ctx})">▶ Run Test</button>`}</td><td>${x.dec_tps?'<strong>'+x.dec_tps+'</strong>':`<button style="padding:2px 7px;font-size:11px" onclick="runTargetedTest('${esc(x.model_id)}', ${x.ctx})">▶ Run Test</button>`}</td>
     <td>${x.deep_dec_tps||'-'}</td><td>${x.img_pp_ms?(x.img_pp_ms/1000).toFixed(1)+'s':'-'}</td><td>${x.swap_mb}</td>
     <td>${x.g0_free!==''?x.g0_free+'/'+x.g1_free:'-'}</td><td>${esc(x.kv)}</td><td>${x.ncmoe}L</td><td>${esc(x.load_mode)}</td><td>${x.mtp?'ON':'OFF'}</td>
   </tr>`).join('');
@@ -2473,6 +2532,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(wiz.preflight_audit(mdir, probe_net=pnet))
         elif u.path == "/api/wizard/status":
             self._json(wiz.WIZARD.snapshot())
+        elif u.path == "/api/benchmarks/run-status":
+            self._json(wiz.BENCH.snapshot())
         elif u.path == "/api/benchmarks":
             self._json(wiz.build_benchmark_report())
         elif u.path == "/api/benchmarks/export.csv":
@@ -2525,6 +2586,12 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/wizard/cancel":
             wiz.WIZARD.cancel()
             self._json({"ok": True})
+        elif p == "/api/benchmarks/run-test":
+            if is_router_busy():
+                self._json({"ok": False, "error": "Active router slot is currently busy — stop or wait for it to finish before benchmarking."})
+            else:
+                ok, msg = wiz.BENCH.start(str(body.get("model_id","")), body.get("ctx", 131072))
+                self._json({"ok": ok, "error": "" if ok else msg, "message": msg if ok else ""})
         elif p == "/api/benchmarks/fetch-hf":
             self._json(wiz.fetch_hf_metrics())
         elif p == "/api/autostart":

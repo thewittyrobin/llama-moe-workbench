@@ -511,6 +511,28 @@ def build_benchmark_report():
             "vision": vis_lbl, "swap_safe": r["swap_mb"] <= 64.0, "swap_mb": r["swap_mb"],
             "kv": r["kv"], "mtp": r["mtp"], "intel_index": r["intel_index"], "hf": r["hf"],
         })
+    # Include configured models that have not been benchmarked yet so UI shows "Untested" + Run Test button
+    cfg_models = (hw.load_config().get("models") or {})
+    seen_quick_ids = {q["model_id"].lower() for q in quick}
+    for cmid, cmeta in cfg_models.items():
+        if cmid.lower() in seen_quick_ids:
+            continue
+        intel = _lookup_model_intel(cmid, cat_models, hf_cache)
+        aliases = []
+        for cm in cat_models:
+            if cm["id"].lower() == cmid.lower():
+                aliases = [a.lower() for a in (cm.get("aliases") or [])]
+        if any(a in seen_quick_ids for a in aliases):
+            continue
+        quick.append({
+            "model_id": cmid, "display_name": cmeta.get("label") or intel.get("display_name") or cmid,
+            "best_ctx": 131072, "rating": "Untested",
+            "reading": "Untested", "typing": "Untested", "deep_typing": "",
+            "vision": "Untested" if cmeta.get("mmproj") else "Text only",
+            "swap_safe": True, "swap_mb": 0.0, "kv": "q8_0/q4_0", "mtp": True,
+            "intel_index": intel.get("intelIndex"), "hf": intel.get("hf") or {},
+            "untested": True,
+        })
     return {"quick": quick, "extensive": rows, "hf_cached_count": len(hf_cache), "updated_at": datetime.datetime.now().isoformat(timespec="seconds")}
 
 def export_benchmarks_csv():
@@ -763,6 +785,96 @@ class WizardRunner:
                 "logs": list(self.logs), "last_error": self.last_error,
             }
 
+
+
+class SingleBenchRunner:
+    """Runs moe_sweeper.py for one configured (model_id, ctx) target on demand."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = False
+        self.phase = "Idle"
+        self.target = ""
+        self.logs = deque(maxlen=250)
+        self.last_ok = None
+
+    def log(self, msg):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            self.logs.append(f"[{ts}] {msg}")
+
+    def start(self, model_id, ctx):
+        with self.lock:
+            if self.busy:
+                return False, "A benchmark test is already running."
+            cfg = hw.load_config()
+            mmeta = (cfg.get("models") or {}).get(model_id)
+            if not mmeta:
+                # Allow alias lookup from catalog -> config.local.json
+                cat_models = load_catalog().get("models", [])
+                for cm in cat_models:
+                    if cm["id"] == model_id or model_id in (cm.get("aliases") or []):
+                        if cm["id"] in (cfg.get("models") or {}):
+                            model_id = cm["id"]
+                            mmeta = cfg["models"][model_id]
+                            break
+            if not mmeta:
+                return False, f"Model '{model_id}' is not in config.local.json."
+            mpath = hw.expand(mmeta.get("model", ""))
+            if not mpath or not Path(mpath).is_file():
+                return False, f"Model file not found: {mpath}"
+            bin_path = hw.expand((cfg.get("binaries") or {}).get("betelgeuse") or (cfg.get("binaries") or {}).get("stock") or "")
+            if not bin_path or not Path(bin_path).is_file():
+                return False, f"Engine binary not found: {bin_path}"
+            ctx_val = max(32768, min(1048576, int(ctx or 131072)))
+            self.busy = True
+            self.target = f"{model_id} @ {ctx_val//1024}K"
+            self.phase = f"Running {self.target}..."
+            self.last_ok = None
+            self.logs.clear()
+        threading.Thread(target=self._run, args=(bin_path, mpath, model_id, mmeta, ctx_val), daemon=True).start()
+        return True, f"Started {self.target}"
+
+    def _run(self, bin_path, mpath, model_id, mmeta, ctx_val):
+        try:
+            self.log(f"Starting targeted auto-tune for {model_id} @ {ctx_val:,} tokens...")
+            tier_map = {32768: "32k", 65536: "64k", 131072: "131072", 262144: "262144", 524288: "512k", 1048576: "1m"}
+            tier_arg = tier_map.get(ctx_val, str(ctx_val))
+            cmd = [
+                sys.executable, str(ROOT_DIR / "moe_sweeper.py"),
+                "--binary", bin_path, "--model", mpath, "--model-id", model_id,
+                "--tiers", tier_arg,
+            ]
+            mm = hw.expand(mmeta.get("mmproj", ""))
+            if mm and Path(mm).is_file():
+                cmd.extend(["--mmproj", mm])
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            PID_FILE.write_text(str(p.pid), encoding="utf-8")
+            for ln in iter(p.stdout.readline, ""):
+                if ln.strip():
+                    self.log(ln.rstrip())
+            rc = p.wait()
+            PID_FILE.unlink(missing_ok=True)
+            if rc != 0:
+                raise RuntimeError(f"Benchmark exited with status {rc}")
+            with self.lock:
+                self.last_ok = True
+                self.phase = f"Done: {self.target} saved to tuned_tiers.json"
+                self.busy = False
+            self.log("Benchmark complete! Refreshing chart & cards.")
+        except Exception as ex:
+            with self.lock:
+                self.last_ok = False
+                self.phase = f"Failed: {ex}"
+                self.busy = False
+            self.log(f"ERROR: {ex}")
+
+    def snapshot(self):
+        with self.lock:
+            return {"busy": self.busy, "target": self.target, "phase": self.phase, "last_ok": self.last_ok, "logs": list(self.logs)}
+
+
+BENCH = SingleBenchRunner()
 
 WIZARD = WizardRunner()
 

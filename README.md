@@ -90,6 +90,11 @@ Measured on **RTX 5060 Ti (16 GB, PCIe 4.0 x8) + RTX 3070 Ti (8 GB, PCIe 3.0 x4)
 
 ---
 
+## Privacy & Online Data Disclosure (Offline by Default)
+
+- **Zero background internet calls:** `moe_control.py` operates 100% offline on `127.0.0.1`.
+- **Manual-only Hugging Face fetch:** live model-card metrics (downloads, likes, license, published `MMLU-Pro`/`GPQA`/`SWE-bench`/`IFEval` scores) are fetched from `https://huggingface.co` **only when you explicitly click `Fetch HF Metrics`** (or start a download in the Setup Wizard), and cached locally in gitignored `hf_metrics_cache.json`.
+
 ## Security Hardening (Built-In)
 
 Running local AI control panels alongside everyday web browsing carries real localhost risks (cross-site CSRF, DNS rebinding, and INI/systemd injection). `moe_control.py` protects against all of them out of the box:
