@@ -7,6 +7,7 @@
 __pycache__/
 config.local.json
 control_state.json
+hf_metrics_cache.json
 lab_results.json
 snapshots/
 sweep_results.csv

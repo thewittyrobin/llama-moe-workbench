@@ -73,7 +73,17 @@
         "64k",
         "128k",
         "256k"
-      ]
+      ],
+      "aliases": [
+        "heretic_v3_q4"
+      ],
+      "intelligence": {
+        "intelIndex": 93.2,
+        "coding": 94.2,
+        "reasoning": 93,
+        "agentic": 97.6,
+        "source": "Audited 5-Model Ringer"
+      }
     },
     {
       "id": "qwen4-35b-heretic-v3-q5",
@@ -101,7 +111,17 @@
         "64k",
         "128k",
         "256k"
-      ]
+      ],
+      "aliases": [
+        "heretic_v3_q5"
+      ],
+      "intelligence": {
+        "intelIndex": 96.7,
+        "coding": 100,
+        "reasoning": 97,
+        "agentic": 99.1,
+        "source": "Audited 5-Model Ringer"
+      }
     },
     {
       "id": "qwen4-35b-stock",
@@ -129,7 +149,17 @@
         "64k",
         "128k",
         "256k"
-      ]
+      ],
+      "aliases": [
+        "stock"
+      ],
+      "intelligence": {
+        "intelIndex": 95.1,
+        "coding": 94.2,
+        "reasoning": 95,
+        "agentic": 91.7,
+        "source": "Audited 5-Model Ringer"
+      }
     },
     {
       "id": "muse-glimmer-1.5-30b-q5",
@@ -150,7 +180,17 @@
         "32k",
         "64k",
         "128k"
-      ]
+      ],
+      "aliases": [
+        "muse_glimmer_q5"
+      ],
+      "intelligence": {
+        "intelIndex": 89.1,
+        "coding": 85,
+        "reasoning": 84,
+        "agentic": 98.9,
+        "source": "Audited 5-Model Ringer"
+      }
     },
     {
       "id": "muse-glimmer-1.5-30b-q4",
@@ -171,7 +211,17 @@
         "32k",
         "64k",
         "128k"
-      ]
+      ],
+      "aliases": [
+        "muse_glimmer_q4"
+      ],
+      "intelligence": {
+        "intelIndex": 84.0,
+        "coding": 84,
+        "reasoning": 81,
+        "agentic": 86,
+        "source": "Quant estimate from Q5"
+      }
     },
     {
       "id": "muse-glimmer-1.5-30b-iq2m",
@@ -191,7 +241,17 @@
       "default_tiers": [
         "32k",
         "64k"
-      ]
+      ],
+      "aliases": [
+        "muse_glimmer_iq2m"
+      ],
+      "intelligence": {
+        "intelIndex": 74.0,
+        "coding": 74,
+        "reasoning": 72,
+        "agentic": 74,
+        "source": "Quant estimate"
+      }
     }
   ]
 }

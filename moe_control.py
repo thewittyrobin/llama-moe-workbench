@@ -1355,7 +1355,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   #tip-float{position:fixed;z-index:10050;max-width:300px;padding:9px 11px;border-radius:8px;background:#0a0d14;border:1px solid #4864a3;color:#e6ecfb;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.6);pointer-events:none;opacity:0;transition:opacity .12s}
   #tip-float.show{opacity:1}
 
-    /* Interactive Cross-Tab Spotlight Cutout Tour */
+    .bchart-wrap{background:#0b101b;border:1px solid var(--b);border-radius:10px;padding:10px;margin-bottom:12px}
+  .bchart-svg-box{position:relative;width:100%;height:clamp(280px,42vh,440px);background:#080c14;border:1px solid #1c273d;border-radius:8px;overflow:hidden}
+  .bchart-tip{position:absolute;z-index:25;pointer-events:none;display:none;min-width:225px;max-width:290px;background:rgba(8,12,20,.97);border:1px solid #22d3ee;border-radius:8px;padding:9px 10px;font-size:11.5px;box-shadow:0 10px 28px rgba(0,0,0,.7)}
+  .bchart-tip.show{display:block}
+  .bchart-sel{margin-top:8px;padding:8px 11px;border-radius:8px;background:#101728;border:1px solid #2b3c60;display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px}
+  .bchart-sel.show{display:flex}
+
+  /* Interactive Cross-Tab Spotlight Cutout Tour */
   #tour-shield{position:fixed;inset:0;z-index:10010;display:none;background:transparent;cursor:pointer}
   #tour-spot{position:fixed;z-index:10015;display:none;pointer-events:none;border-radius:10px;border:2px solid #5b8cff;box-shadow:0 0 0 9999px rgba(6,8,13,.76),0 0 26px rgba(91,140,255,.6);transition:left .24s ease,top .24s ease,width .24s ease,height .24s ease}
   #tour-card{position:fixed;z-index:10025;display:none;width:min(410px,calc(100vw - 24px));background:var(--card);border:1px solid #4c73c4;border-radius:12px;padding:16px;box-shadow:0 16px 44px rgba(0,0,0,.78);transition:left .22s ease,top .22s ease}
@@ -1582,23 +1589,60 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div class="tab-pane" id="pane-res">
-  <div class="wrap" style="padding-bottom:24px;max-width:1200px;margin:0 auto">
+  <div class="wrap" style="padding-bottom:24px;max-width:1280px;margin:0 auto">
     <div class="card" id="res-card">
       <div class="flex-between" style="margin-bottom:10px">
-        <h2 style="margin:0">Measured Benchmark Breakdown <span class="qtip" data-tip="Easy Mode shows simple traffic-light cards; switch to Advanced Mode in the header for the full sortable matrix and CSV/JSON export.">?</span></h2>
-        <div style="display:flex;gap:6px">
+        <h2 style="margin:0">Benchmark Landscape &amp; Results <span class="qtip" data-tip="Visual point chart of every tested model on your hardware. Hover any dot for speed, VRAM, swap, KV, and intelligence/Hugging Face metrics — click a dot to load that exact config.">?</span></h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button onclick="fetchHfMetrics()" id="btn-hf-fetch" data-tip="Fetch live downloads, likes, license, and published benchmark scores (MMLU-Pro, GPQA, SWE-bench, LiveCodeBench, IFEval, etc.) from Hugging Face model cards.">↻ Fetch HF Metrics</button>
           <button onclick="loadBenchmarks()">↻ Refresh</button>
-          <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button>⬇ Export CSV</button></a>
-          <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button>⬇ Export JSON</button></a>
+          <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button>⬇ CSV</button></a>
+          <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button>⬇ JSON</button></a>
         </div>
       </div>
+
+      <!-- Interactive Inline SVG Point Chart -->
+      <div class="bchart-wrap" id="bchart-wrap">
+        <div class="flex-between" style="margin-bottom:8px;gap:6px">
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+            <span class="hint" style="margin:0;color:#22d3ee;font-weight:700">CHART:</span>
+            <button class="active" data-bpre="read-write" onclick="setBenchPreset('read-write',this)" data-tip="Y = Reading / Prefill speed (t/s), X = Typing / Decode speed (t/s). Top-right is fastest overall.">Reading vs Typing</button>
+            <button data-bpre="intel-speed" onclick="setBenchPreset('intel-speed',this)" data-tip="Y = Intelligence Index (0–100), X = Typing / Decode speed (t/s). Top-right is smartest AND fastest.">Intel vs Speed</button>
+            <button data-bpre="code-speed" onclick="setBenchPreset('code-speed',this)" data-tip="Y = Coding Score, X = Decode speed (t/s).">Coding vs Speed</button>
+            <button data-bpre="ctx-speed" onclick="setBenchPreset('ctx-speed',this)" data-tip="Shows how each model holds speed across 32K–1M context lengths.">Speed vs Context</button>
+          </div>
+          <div class="adv-only" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:11.5px">
+            <label style="margin:0;font-weight:500">X:<select id="bx-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()">
+              <option value="dec_tps" selected>Decode t/s</option><option value="pp_tps">Prefill t/s</option>
+              <option value="ctx">Context (K)</option><option value="min_free_vram">Min Free VRAM</option>
+              <option value="intel_index">Intel Index</option><option value="coding_score">Coding Score</option>
+            </select></label>
+            <label style="margin:0;font-weight:500">Y:<select id="by-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()">
+              <option value="pp_tps" selected>Prefill / Reading t/s</option><option value="dec_tps">Decode t/s</option>
+              <option value="intel_index">Intel Index</option><option value="coding_score">Coding Score</option>
+              <option value="reasoning_score">Reasoning Score</option><option value="agentic_score">Agentic Score</option>
+            </select></label>
+            <button id="btn-blabels" class="active" onclick="toggleBenchLabels()" style="padding:3px 8px">Labels: ON</button>
+          </div>
+        </div>
+        <div class="bchart-svg-box" id="bchart-box">
+          <svg id="bchart-svg" width="100%" height="100%"></svg>
+          <div class="bchart-tip" id="bchart-tip"></div>
+        </div>
+        <div class="flex-between" style="margin-top:6px;font-size:11px;color:var(--m)">
+          <div id="bchart-legend" style="display:flex;gap:12px;flex-wrap:wrap"></div>
+          <div id="bchart-stats" style="font-family:ui-monospace,monospace"></div>
+        </div>
+        <div class="bchart-sel" id="bchart-sel"></div>
+      </div>
+
       <div class="easy-only">
         <div class="mcard-grid" id="res-quick"></div>
       </div>
       <div class="adv-only" style="overflow-x:auto">
         <table class="tbl" id="res-table">
           <thead><tr>
-            <th>Model</th><th>Ctx</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Deep Dec</th><th>Vision</th><th>Swap (MB)</th><th>G0/G1 Free</th><th>KV</th><th>Offload</th><th>Load</th><th>MTP</th>
+            <th>Model</th><th>Ctx</th><th>Intel</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Deep Dec</th><th>Vision</th><th>Swap (MB)</th><th>G0/G1 Free</th><th>KV</th><th>Offload</th><th>Load</th><th>MTP</th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -1606,9 +1650,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 </div>
-
-<!-- Floating Tooltip -->
-<div id="tip-float"></div>
 
 <!-- Interactive Cross-Tab Spotlight Tour -->
 <div id="tour-shield" onclick="closeTour(false)"></div>
@@ -2097,23 +2138,175 @@ async function pollWizard(){
   }catch(e){}
 }
 
+let _benchData = null, _bShowLabels = true, _bSelKey = null;
+const _bPalette = ['#22d3ee','#10b981','#f59e0b','#a78bfa','#f43f5e','#38bdf8','#84cc16','#fb923c'];
+const _bAxisMeta = {
+  dec_tps: { label: 'Decode / Typing Speed (t/s)' },
+  pp_tps: { label: 'Prefill / Reading Speed (t/s)' },
+  ctx: { label: 'Context Window (tokens)' },
+  min_free_vram: { label: 'Tightest Free GPU VRAM (MiB)' },
+  intel_index: { label: 'Intelligence Index (0–100)' },
+  coding_score: { label: 'Coding Score (0–100)' },
+  reasoning_score: { label: 'Reasoning Score (0–100)' },
+  agentic_score: { label: 'Agentic Score (0–100)' },
+};
+
+function setBenchPreset(name, btn){
+  document.querySelectorAll('[data-bpre]').forEach(b => b.classList.toggle('active', b === btn));
+  const bx = document.getElementById('bx-axis'), by = document.getElementById('by-axis');
+  if(name==='read-write'){ bx.value='dec_tps'; by.value='pp_tps'; }
+  else if(name==='intel-speed'){ bx.value='dec_tps'; by.value='intel_index'; }
+  else if(name==='code-speed'){ bx.value='dec_tps'; by.value='coding_score'; }
+  else if(name==='ctx-speed'){ bx.value='ctx'; by.value='dec_tps'; }
+  renderBenchChart();
+}
+function toggleBenchLabels(){
+  _bShowLabels = !_bShowLabels;
+  const b = document.getElementById('btn-blabels');
+  if(b){ b.textContent = 'Labels: ' + (_bShowLabels?'ON':'OFF'); b.classList.toggle('active', _bShowLabels); }
+  renderBenchChart();
+}
+async function fetchHfMetrics(){
+  const b = document.getElementById('btn-hf-fetch');
+  if(b){ b.disabled = true; b.textContent = 'Fetching HF...'; }
+  try{
+    const r = await api('/api/benchmarks/fetch-hf', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    if(b) b.textContent = r.ok ? `✓ HF (${r.models_updated})` : 'HF Fetch Failed';
+    await loadBenchmarks();
+    setTimeout(()=>{ if(b){ b.disabled=false; b.textContent='↻ Fetch HF Metrics'; } }, 2200);
+  }catch(e){
+    if(b){ b.disabled=false; b.textContent='↻ Fetch HF Metrics'; }
+  }
+}
+
+function renderBenchChart(){
+  const box = document.getElementById('bchart-box'), svg = document.getElementById('bchart-svg');
+  if(!box || !svg || !_benchData) return;
+  const W = Math.max(300, box.clientWidth || 720), H = Math.max(240, box.clientHeight || 340);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const xk = document.getElementById('bx-axis').value || 'dec_tps';
+  const yk = document.getElementById('by-axis').value || 'pp_tps';
+  const allRows = (_benchData.extensive || []).filter(r => r[xk] !== null && r[xk] !== undefined && r[yk] !== null && r[yk] !== undefined && Number(r[xk]) > 0 && Number(r[yk]) > 0);
+  const pad = { l: 60, r: 26, t: 20, b: 40 };
+  const pw = Math.max(80, W - pad.l - pad.r), ph = Math.max(80, H - pad.t - pad.b);
+
+  if(!allRows.length){
+    svg.innerHTML = `<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="#94a3b8" font-size="13">No measured points have both ${_bAxisMeta[xk].label} and ${_bAxisMeta[yk].label} yet.</text>`;
+    document.getElementById('bchart-stats').textContent = '0 plotted';
+    return;
+  }
+
+  const xs = allRows.map(r => Number(r[xk])), ys = allRows.map(r => Number(r[yk]));
+  let xMin = Math.min(...xs), xMax = Math.max(...xs), yMin = Math.min(...ys), yMax = Math.max(...ys);
+  const xSpan = Math.max(xMax - xMin, xMax * 0.25, 1), ySpan = Math.max(yMax - yMin, yMax * 0.25, 1);
+  xMin = Math.max(0, xMin - xSpan * 0.14); xMax = xMax + xSpan * 0.16;
+  yMin = Math.max(0, yMin - ySpan * 0.14); yMax = yMax + ySpan * 0.16;
+
+  const mx = v => pad.l + ((v - xMin) / Math.max(1e-6, xMax - xMin)) * pw;
+  const my = v => pad.t + (1 - (v - yMin) / Math.max(1e-6, yMax - yMin)) * ph;
+  const fmtV = (k, v) => k==='ctx' ? (v>=1048576?'1M':Math.round(v/1024)+'K') : (v>=100?Math.round(v):v.toFixed(0));
+
+  const models = Array.from(new Set(allRows.map(r => r.model_id))).sort();
+  const colorOf = mid => _bPalette[models.indexOf(mid) % _bPalette.length];
+
+  let out = '';
+  for(let i=0;i<=5;i++){
+    const xv = xMin + (xMax - xMin) * (i/5), yv = yMin + (yMax - yMin) * (i/5);
+    const gx = mx(xv), gy = my(yv);
+    out += `<line x1="${gx}" y1="${pad.t}" x2="${gx}" y2="${pad.t+ph}" stroke="#1c273d" stroke-dasharray="3 3"/>`;
+    out += `<text x="${gx}" y="${pad.t+ph+16}" text-anchor="middle" fill="#94a3b8" font-size="10" font-family="monospace">${fmtV(xk, xv)}</text>`;
+    out += `<line x1="${pad.l}" y1="${gy}" x2="${pad.l+pw}" y2="${gy}" stroke="#1c273d" stroke-dasharray="3 3"/>`;
+    out += `<text x="${pad.l-8}" y="${gy+3}" text-anchor="end" fill="#94a3b8" font-size="10" font-family="monospace">${fmtV(yk, yv)}</text>`;
+  }
+  out += `<text x="${pad.l+pw/2}" y="${H-8}" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace">${esc(_bAxisMeta[xk].label)}</text>`;
+  out += `<text x="15" y="${pad.t+ph/2}" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace" transform="rotate(-90 15 ${pad.t+ph/2})">${esc(_bAxisMeta[yk].label)}</text>`;
+
+  // Reference speed line (40 t/s interactive fast target)
+  if(xk==='dec_tps' && 40 > xMin && 40 < xMax){
+    const rx = mx(40);
+    out += `<line x1="${rx}" y1="${pad.t}" x2="${rx}" y2="${pad.t+ph}" stroke="#10b981" stroke-dasharray="5 4" opacity="0.55"/>`;
+    out += `<text x="${rx+4}" y="${pad.t+13}" fill="#10b981" font-size="9.5" font-family="monospace">40 t/s Fast</text>`;
+  }
+
+  // Points
+  allRows.forEach((r, idx) => {
+    const px = mx(Number(r[xk])), py = my(Number(r[yk]));
+    const col = colorOf(r.model_id);
+    const rad = Math.max(5.5, Math.min(11, 5 + Math.log2(Math.max(16, r.ctx/1024)) - 3.5));
+    const isSel = r.key === _bSelKey;
+    const swapCol = r.swap_mb <= 64 ? '#10b981' : '#f43f5e';
+    const shortLbl = `${r.model_id.replace('heretic_v3_','v3-').replace('heretic_fused','v2-fused')} ${r.ctx>=1048576?'1M':Math.round(r.ctx/1024)+'K'}`;
+    out += `<g class="bpt" data-bkey="${esc(r.key)}" transform="translate(${px},${py})" style="cursor:pointer">`;
+    out += `<circle r="${rad+3.5}" fill="none" stroke="${swapCol}" stroke-width="${isSel?2.2:1.2}" opacity="${isSel?1:0.55}"/>`;
+    out += `<circle r="${rad}" fill="${col}" stroke="${isSel?'#fff':'#080c14'}" stroke-width="${isSel?2:1.2}"/>`;
+    if(_bShowLabels){
+      const lx = px > W * 0.76 ? -(rad + 6) : (rad + 6);
+      const anc = px > W * 0.76 ? 'end' : 'start';
+      out += `<text x="${lx}" y="3.5" text-anchor="${anc}" fill="${isSel?'#fff':'#dbe5f5'}" font-size="10" font-family="monospace" font-weight="${isSel?'700':'500'}" pointer-events="none">${esc(shortLbl)}</text>`;
+    }
+    out += `</g>`;
+  });
+
+  svg.innerHTML = out;
+  document.getElementById('bchart-legend').innerHTML = models.map(m => `<span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${colorOf(m)};margin-right:4px"></span>${esc(m)}</span>`).join('') + `<span style="opacity:.75">| Green ring = Zero-swap · Size = Context</span>`;
+  document.getElementById('bchart-stats').textContent = `${allRows.length} configs plotted`;
+
+  const tip = document.getElementById('bchart-tip');
+  svg.querySelectorAll('.bpt').forEach(el => {
+    const r = allRows.find(x => x.key === el.dataset.bkey);
+    el.onmouseenter = e => {
+      const br = box.getBoundingClientRect();
+      const lx = e.clientX - br.left, ly = e.clientY - br.top;
+      tip.style.left = (lx > W * 0.62 ? Math.max(8, lx - 255) : lx + 14) + 'px';
+      tip.style.top = Math.max(8, Math.min(H - 170, ly - 18)) + 'px';
+      const hfScores = (r.hf && r.hf.card_scores) ? Object.entries(r.hf.card_scores).slice(0,4).map(([k,v])=>`${k}: ${v}`).join(' · ') : '';
+      const hfDl = (r.hf && r.hf.downloads) ? `HF: ${r.hf.downloads.toLocaleString()} dl · ${r.hf.likes||0}★` : '';
+      tip.innerHTML = `
+        <div style="font-weight:700;color:#fff">${esc(r.display_name)} <span style="color:#22d3ee">${Math.round(r.ctx/1024)}K</span></div>
+        <div style="font-family:monospace;font-size:10.5px;color:#94a3b8;margin-bottom:4px">${esc(r.kv)} · nc=${r.ncmoe}L · ${esc(r.load_mode)} · MTP=${r.mtp?'ON':'OFF'}</div>
+        <div style="font-family:monospace;font-size:11px;display:grid;grid-template-columns:1fr 1fr;gap:2px 8px">
+          <span>Read: <b style="color:#22d3ee">${r.pp_tps} t/s</b></span>
+          <span>Type: <b style="color:#10b981">${r.dec_tps} t/s</b></span>
+          <span>Deep: <b>${r.deep_dec_tps||'-'} t/s</b></span>
+          <span>Swap: <b style="color:${r.swap_mb<=64?'#10b981':'#f43f5e'}">${r.swap_mb}M</b></span>
+          <span>Vision: <b>${r.img_pp_ms?(r.img_pp_ms/1000).toFixed(1)+'s':'-'}</b></span>
+          <span>Free: <b>${r.g0_free!==''?r.g0_free+'/'+r.g1_free:'-'}</b></span>
+        </div>
+        ${r.intel_index!=null?`<div style="margin-top:4px;padding-top:4px;border-top:1px solid #222f46;font-family:monospace;font-size:10.5px;color:#c4b5fd">Intel ${r.intel_index} · Code ${r.coding_score??'-'} · Reason ${r.reasoning_score??'-'} · Agent ${r.agentic_score??'-'}</div>`:''}
+        ${hfDl?`<div style="font-family:monospace;font-size:10px;color:#94a3b8;margin-top:2px">${esc(hfDl)}</div>`:''}
+        ${hfScores?`<div style="font-family:monospace;font-size:10px;color:#67e8f9;margin-top:1px">${esc(hfScores)}</div>`:''}`;
+      tip.classList.add('show');
+    };
+    el.onmouseleave = () => tip.classList.remove('show');
+    el.onclick = () => {
+      _bSelKey = r.key;
+      renderBenchChart();
+      const sb = document.getElementById('bchart-sel');
+      sb.innerHTML = `<div><strong>${esc(r.display_name)} @ ${Math.round(r.ctx/1024)}K</strong> — Read <b style="color:#22d3ee">${r.pp_tps} t/s</b> · Type <b style="color:#10b981">${r.dec_tps} t/s</b> · Swap <b>${r.swap_mb}M</b> · ${esc(r.kv)}${r.intel_index!=null?' · Intel <b>'+r.intel_index+'</b>':''}</div><button class="primary" onclick="selectFromBench('${esc(r.model_id)}', ${r.ctx})">Use This Config</button>`;
+      sb.classList.add('show');
+    };
+  });
+}
+
 async function loadBenchmarks(){
   const r = await api('/api/benchmarks');
+  _benchData = r;
+  renderBenchChart();
   const q = document.getElementById('res-quick');
   if(!(r.quick||[]).length){
     q.innerHTML = '<div class="hint">No benchmark results yet. Run the Setup Wizard or moe_sweeper.py to measure your models.</div>';
   } else {
     q.innerHTML = r.quick.map(x => `<div class="mcard">
-      <div class="flex-between"><strong>${esc(x.model_id)}</strong><span class="badge ${x.swap_safe?'answering':'error'}">${x.swap_safe?'Zero Swap ✓':'Swap '+x.swap_mb+'M'}</span></div>
-      <div class="hint" style="margin:6px 0">Best Window: <strong>${(x.best_ctx/1024).toFixed(0)}K</strong> (${esc(x.kv)}) · Rating: <strong>${esc(x.rating)}</strong></div>
+      <div class="flex-between"><strong>${esc(x.display_name || x.model_id)}</strong><span class="badge ${x.swap_safe?'answering':'error'}">${x.swap_safe?'Zero Swap ✓':'Swap '+x.swap_mb+'M'}</span></div>
+      <div class="hint" style="margin:6px 0">Best Window: <strong>${(x.best_ctx/1024).toFixed(0)}K</strong> (${esc(x.kv)}) · Rating: <strong>${esc(x.rating)}</strong>${x.intel_index!=null?' · Intel <strong>'+x.intel_index+'</strong>':''}</div>
       <div style="font-size:12.5px">Reading: <strong>${esc(x.reading)}</strong> · Typing: <strong>${esc(x.typing)}</strong>${x.deep_typing?' (deep: '+esc(x.deep_typing)+')':''}</div>
-      <div class="hint">Vision: ${esc(x.vision)} · MTP: ${x.mtp?'ON':'OFF'}</div>
+      <div class="hint">Vision: ${esc(x.vision)} · MTP: ${x.mtp?'ON':'OFF'}${(x.hf&&x.hf.downloads)?' · HF '+x.hf.downloads.toLocaleString()+' dl':''}</div>
       <button class="primary" style="width:100%;margin-top:8px" onclick="selectFromBench('${esc(x.model_id)}', ${x.best_ctx})">Use This Model</button>
     </div>`).join('');
   }
   const tb = document.querySelector('#res-table tbody');
   tb.innerHTML = (r.extensive||[]).map(x => `<tr>
-    <td>${esc(x.model_id)}</td><td>${(x.ctx/1024).toFixed(0)}K</td><td><strong>${x.pp_tps||'-'}</strong></td><td><strong>${x.dec_tps||'-'}</strong></td>
+    <td>${esc(x.display_name || x.model_id)}</td><td>${(x.ctx/1024).toFixed(0)}K</td><td>${x.intel_index??'-'}</td><td><strong>${x.pp_tps||'-'}</strong></td><td><strong>${x.dec_tps||'-'}</strong></td>
     <td>${x.deep_dec_tps||'-'}</td><td>${x.img_pp_ms?(x.img_pp_ms/1000).toFixed(1)+'s':'-'}</td><td>${x.swap_mb}</td>
     <td>${x.g0_free!==''?x.g0_free+'/'+x.g1_free:'-'}</td><td>${esc(x.kv)}</td><td>${x.ncmoe}L</td><td>${esc(x.load_mode)}</td><td>${x.mtp?'ON':'OFF'}</td>
   </tr>`).join('');
@@ -2264,6 +2457,8 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/wizard/cancel":
             wiz.WIZARD.cancel()
             self._json({"ok": True})
+        elif p == "/api/benchmarks/fetch-hf":
+            self._json(wiz.fetch_hf_metrics())
         elif p == "/api/autostart":
             ok, msg = wiz.install_autostart_unit(UI_PORT, TAP_PORT)
             self._json({"ok": ok, "message": msg if ok else "", "error": "" if ok else msg})

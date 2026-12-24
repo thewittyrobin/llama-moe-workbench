@@ -38,6 +38,7 @@ PID_FILE = ROOT_DIR / ".wizard_active.pid"
 TUNED_PATH = ROOT_DIR / "tuned_tiers.json"
 SWEEP_JSON = ROOT_DIR / "sweep_results.json"
 LOCAL_CFG = ROOT_DIR / "config.local.json"
+HF_CACHE_PATH = ROOT_DIR / "hf_metrics_cache.json"
 AUTOSTART_UNIT = Path.home() / ".config/systemd/user/llama-moe-workbench.service"
 
 
@@ -370,9 +371,89 @@ def install_autostart_unit(ui_port=8788, tap_port=18088):
     return True, f"Installed & enabled {AUTOSTART_UNIT}"
 
 
+
+def _extract_card_benchmarks(readme_text):
+    """Parse common published benchmark scores from a Hugging Face model-card README."""
+    pats = {
+        "MMLU-Pro": r"MMLU[\s_-]*Pro[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "GPQA": r"GPQA(?:\s*Diamond)?[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "SWE-bench": r"SWE[\s_-]*bench(?:\s*Verified)?[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "LiveCodeBench": r"LiveCodeBench[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "IFEval": r"IFEval[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "AIME": r"AIME(?:\s*202\d)?[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+        "HumanEval": r"HumanEval[^0-9]{0,20}(\d{2}(?:\.\d+)?)\s*%?",
+    }
+    found = {}
+    for k, pat in pats.items():
+        m = re.search(pat, readme_text, re.I)
+        if m:
+            try:
+                v = float(m.group(1))
+                if 10.0 <= v <= 100.0:
+                    found[k] = round(v, 1)
+            except Exception:
+                pass
+    return found
+
+
+def fetch_hf_metrics():
+    """Fetch live metadata & README benchmark scores from huggingface.co for catalog models."""
+    cat = load_catalog()
+    cache = json.loads(HF_CACHE_PATH.read_text(encoding="utf-8")) if HF_CACHE_PATH.exists() else {}
+    seen_repos = {}
+    for m in cat["models"]:
+        repo = m.get("repo", "")
+        if not repo or not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", repo):
+            continue
+        if repo not in seen_repos:
+            entry = {"repo": repo, "downloads": 0, "likes": 0, "license": "", "card_scores": {}, "fetched_at": datetime.datetime.now().isoformat(timespec="seconds")}
+            try:
+                req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}", headers={"User-Agent": "llama-moe-workbench/3.1"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    d = json.loads(r.read().decode("utf-8"))
+                entry["downloads"] = int(d.get("downloads") or 0)
+                entry["likes"] = int(d.get("likes") or 0)
+                cd = d.get("cardData") or {}
+                entry["license"] = str(cd.get("license") or "")
+            except Exception as ex:
+                entry["error"] = str(ex)
+            try:
+                req2 = urllib.request.Request(f"https://huggingface.co/{repo}/raw/main/README.md", headers={"User-Agent": "llama-moe-workbench/3.1"})
+                with urllib.request.urlopen(req2, timeout=8) as r:
+                    rm = r.read(120000).decode("utf-8", errors="ignore")
+                entry["card_scores"] = _extract_card_benchmarks(rm)
+            except Exception:
+                pass
+            seen_repos[repo] = entry
+        cache[m["id"]] = seen_repos[repo]
+    atomic_write_json(HF_CACHE_PATH, cache, chmod_600=True)
+    return {"ok": True, "models_updated": len(cache), "repos": seen_repos}
+
+
+def _lookup_model_intel(mid, cat_models, hf_cache):
+    low = str(mid or "").lower()
+    matched = None
+    for m in cat_models:
+        if m["id"].lower() == low or any(a.lower() == low for a in (m.get("aliases") or [])):
+            matched = m
+            break
+    if not matched:
+        if "heretic_fused" in low or "heretic-v2" in low or low == "heretic":
+            return {"intelIndex": 85.5, "coding": 88.0, "reasoning": 86.0, "agentic": 84.0, "source": "Legacy v2 Ringer", "hf": {}}
+        return {"intelIndex": None, "coding": None, "reasoning": None, "agentic": None, "source": "", "hf": {}}
+    base = dict(matched.get("intelligence") or {})
+    hf = hf_cache.get(matched["id"]) or {}
+    base["hf"] = hf
+    base["repo"] = matched.get("repo", "")
+    base["display_name"] = matched.get("name", mid)
+    return base
+
+
 def build_benchmark_report():
-    """Return both Quick Breakdown (Easy Mode) and Extensive Matrix (Advanced Mode)."""
+    """Return Quick Breakdown, Extensive Matrix, and Chart-ready rows with intelligence & HF metrics."""
     tuned = json.loads(TUNED_PATH.read_text(encoding="utf-8")) if TUNED_PATH.exists() else {}
+    cat_models = load_catalog().get("models", [])
+    hf_cache = json.loads(HF_CACHE_PATH.read_text(encoding="utf-8")) if HF_CACHE_PATH.exists() else {}
     rows = []
     by_model = {}
 
@@ -387,16 +468,30 @@ def build_benchmark_report():
         deep_dec = float(val.get("deep_124k_dec_tps") or val.get("deep_117k_dec_tps") or val.get("deep_131k_dec_tps") or 0.0)
         img_ms = int(val.get("img_pp_ms") or 0)
         swap = float(val.get("proc_swap_mb") or 0.0)
+        g0 = val.get("gpu0_free_mib")
+        g1 = val.get("gpu1_free_mib")
+        min_free = min(int(g0), int(g1)) if (g0 is not None and g1 is not None and str(g0) != "" and str(g1) != "") else None
+        intel = _lookup_model_intel(mid, cat_models, hf_cache)
         row = {
-            "key": key, "model_id": mid, "ctx": ctx,
+            "key": key, "model_id": mid,
+            "display_name": intel.get("display_name") or mid,
+            "ctx": ctx,
             "pp_tps": round(pp, 1), "dec_tps": round(dec, 1), "deep_dec_tps": round(deep_dec, 1),
             "warm_s": round(float(val.get("warm_s") or 0.0), 2),
             "img_pp_ms": img_ms, "swap_mb": round(swap, 1),
-            "g0_free": val.get("gpu0_free_mib", ""), "g1_free": val.get("gpu1_free_mib", ""),
+            "g0_free": g0 if g0 is not None else "",
+            "g1_free": g1 if g1 is not None else "",
+            "min_free_vram": min_free,
             "kv": f"{cfg.get('kv', '?')}/{cfg.get('kv_v', cfg.get('kv', '?'))}",
             "ncmoe": cfg.get("ncmoe", 0), "cache_mib": cfg.get("cache", 0),
             "load_mode": cfg.get("load_mode", "?"), "mtp": bool(cfg.get("mtp", False)),
             "mmproj_dev": cfg.get("mmproj_dev", ""),
+            "intel_index": intel.get("intelIndex"),
+            "coding_score": intel.get("coding"),
+            "reasoning_score": intel.get("reasoning"),
+            "agentic_score": intel.get("agentic"),
+            "intel_source": intel.get("source", ""),
+            "hf": intel.get("hf") or {},
             "updated_at": val.get("updated_at", ""),
         }
         rows.append(row)
@@ -411,13 +506,12 @@ def build_benchmark_report():
         tg_lbl = f"{r['dec_tps']:.1f} t/s" if r["dec_tps"] > 0 else "Untested"
         vis_lbl = f"{r['img_pp_ms']/1000:.1f}s ({r['mmproj_dev']})" if r["img_pp_ms"] > 0 else (r["mmproj_dev"] or "CPU")
         quick.append({
-            "model_id": mid, "best_ctx": r["ctx"], "rating": rating,
+            "model_id": mid, "display_name": r["display_name"], "best_ctx": r["ctx"], "rating": rating,
             "reading": pp_lbl, "typing": tg_lbl, "deep_typing": f"{r['deep_dec_tps']:.1f} t/s" if r["deep_dec_tps"] else "",
             "vision": vis_lbl, "swap_safe": r["swap_mb"] <= 64.0, "swap_mb": r["swap_mb"],
-            "kv": r["kv"], "mtp": r["mtp"],
+            "kv": r["kv"], "mtp": r["mtp"], "intel_index": r["intel_index"], "hf": r["hf"],
         })
-    return {"quick": quick, "extensive": rows, "updated_at": datetime.datetime.now().isoformat(timespec="seconds")}
-
+    return {"quick": quick, "extensive": rows, "hf_cached_count": len(hf_cache), "updated_at": datetime.datetime.now().isoformat(timespec="seconds")}
 
 def export_benchmarks_csv():
     rep = build_benchmark_report()
