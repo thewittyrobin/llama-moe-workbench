@@ -1033,6 +1033,7 @@ class TapStore:
         self.active_count = 0
         self.paused = False
         self.app_ctx = {}
+        self.max_images_kept = int(CFG.get('max_images_kept', 4))
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -1065,12 +1066,44 @@ class TapStore:
             self.img_order.clear()
             self.app_ctx.clear()
 
+
+    def set_max_images(self, val):
+        with self.lock:
+            v = int(val)
+            self.max_images_kept = 0 if v <= 0 else min(100, v)
+            return self.max_images_kept
+
+    def trim_old_images(self, req_obj):
+        """Keep only the newest N image_url blocks across messages; replace older ones with a short note."""
+        limit = self.max_images_kept
+        if limit <= 0:
+            return req_obj, 0
+        msgs = req_obj.get("messages")
+        if not isinstance(msgs, list):
+            return req_obj, 0
+        locs = []
+        for mi, m in enumerate(msgs):
+            c = m.get("content")
+            if isinstance(c, list):
+                for pi, part in enumerate(c):
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        locs.append((mi, pi))
+        if len(locs) <= limit:
+            return req_obj, 0
+        drop_n = len(locs) - limit
+        for mi, pi in locs[:drop_n]:
+            msgs[mi]["content"][pi] = {
+                "type": "text",
+                "text": "[older screenshot omitted by Tap Proxy to save context & prefill time]",
+            }
+        return req_obj, drop_n
+
     def set_paused(self, val):
         with self.lock:
             self.paused = bool(val)
             return self.paused
 
-    def start_trace(self, path, req_obj):
+    def start_trace(self, path, req_obj, trimmed_images=0):
         with self.lock:
             if self.paused:
                 return None
@@ -1127,6 +1160,7 @@ class TapStore:
             "n_tools": len(tools_obj), "n_messages": len(msgs),
             "images": images_meta, "messages_tail": parsed[-6:],
             "est_img_tokens": est_img_tok, "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
+            "trimmed_images": int(trimmed_images or 0),
             "app_id": app_id, "app_label": app_lbl,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
@@ -1229,7 +1263,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1318,11 +1352,15 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                 req_obj = json.loads(body.decode("utf-8"))
                 client_stream = bool(req_obj.get("stream", False))
                 orig_model = req_obj.get("model", "")
-                tid = TAP.start_trace(self.path, req_obj)
+                req_obj, trimmed_n = TAP.trim_old_images(req_obj)
+                tid = TAP.start_trace(self.path, req_obj, trimmed_images=trimmed_n)
+                need_reencode = (trimmed_n > 0)
                 if (not client_stream) and ("/chat/completions" in self.path) and req_obj.get("n", 1) == 1:
                     up = dict(req_obj); up["stream"] = True
                     send_body = json.dumps(up).encode("utf-8")
                     upgraded = True
+                elif need_reencode:
+                    send_body = json.dumps(req_obj).encode("utf-8")
             except Exception:
                 pass
         hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and k.lower() != "accept-encoding"}
@@ -1591,6 +1629,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn active" data-sz="300px" onclick="setPaneSize('300px')" data-tip="Medium pane height (300px).">M</button>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
+        <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agents like OpenCode/OpenSky never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
       </div>
@@ -2103,6 +2142,7 @@ document.addEventListener('keydown', e => { if(e.key==='Escape'){ closeTour(fals
 try{ const sh=localStorage.getItem('wb_pane_h'); if(sh) setPaneSize(sh); }catch(e){}
 function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); const b=document.getElementById('btn-copy'); b.textContent='Copied ✓'; setTimeout(()=>b.textContent='Copy URL',1500); }
 async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
+async function setMaxImages(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_images_kept:Number(v)})}); pollMonitor(); }
 async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
 function updatePaneText(el, txt){ if(el.textContent===txt) return; const st=(el.scrollHeight-el.scrollTop-el.clientHeight)<40; el.textContent=txt; if(st) el.scrollTop=el.scrollHeight; }
@@ -2223,6 +2263,8 @@ function renderTraces(data){
   tapUrl = data.tap_url || '';
   const pb = document.getElementById('btn-pause');
   if(pb) pb.textContent = data.paused ? '▶ Resume Capture' : '⏸ Pause Capture';
+  const mi = document.getElementById('c-max-img');
+  if(mi && data.max_images_kept !== undefined && String(data.max_images_kept) !== mi.value && document.activeElement !== mi) mi.value = String(data.max_images_kept);
   document.getElementById('tap-url-box').textContent = tapUrl;
   renderAppCtxStrip(data.app_ctx);
   const bar = document.getElementById('turn-bar'), view = document.getElementById('single-view');
@@ -2295,7 +2337,7 @@ function renderTraces(data){
     <span class="ctx-bar" data-tip="Cyan = Images (${imgPct}%) · Green = Text & Tools (${txtPct}%)"><span class="seg-img" style="width:${imgPct}%"></span><span class="seg-txt" style="width:${txtPct}%"></span></span>
     <span style="color:#22d3ee" data-tip="Estimated image token footprint (${ims.length} screenshots attached).">🖼 ${ims.length} img (~${_fmtTok(imgTok)} tok · ${imgPct}%)</span>
     <span style="color:#10b981" data-tip="Estimated text + tool schema token footprint.">📝 Text (~${_fmtTok(txtTok)} tok · ${txtPct}%)</span>
-    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>`;
+    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}`;
 
   // Compact 3D Rolodex / Cover-Flow Carousel OR Exploded Grid View
   const mw = el.querySelector('[data-r="media-wrap"]');
@@ -3045,6 +3087,9 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/traces/clear":
             TAP.clear()
             self._json({"ok": True})
+        elif p == "/api/traces/settings":
+            val = TAP.set_max_images(body.get("max_images_kept", 4))
+            self._json({"ok": True, "max_images_kept": val})
         elif p == "/api/traces/pause":
             paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
             self._json({"ok": True, "paused": paused})
