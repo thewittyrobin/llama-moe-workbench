@@ -10,6 +10,8 @@ Works with **Open WebUI**, **OpenCode**, **Cline**, **OpenSky**, and any OpenAI-
 
 ## Problems This Solves (Why People Use It)
 
+- **"I want a one-click installer that downloads models, builds the fastest engine, tests everything up front, and resumes if my PC crashes."**
+  Open the built-in **Setup Wizard** tab (`setup_wizard.py`): it scans your GPUs, RAM, and drive type (**NVMe vs SATA SSD vs HDD**), gives an honest upfront ETA, lets you pick **Uncensored / Standard / Both / Custom** models, downloads via resumable verified `.part` transfers, natively compiles our patched **[`thewittyrobin/Betelgeuse` (`workbench-tuned`)](https://github.com/thewittyrobin/Betelgeuse/tree/workbench-tuned)** or stock `llama.cpp`, batch-tunes every model with thermal/swap watchdogs + crash-resume checkpoints (`wizard_state.json`), and displays **Quick** (Easy Mode) vs. **Extensive** (Advanced Mode) benchmark breakdowns.
 - **"I don't know how to load a large MoE GGUF model on my GPUs (`--tensor-split`, `-ncmoe`, `-ot`, `-ctk/-ctv`)."**
   `moe_control.py` probes your live free VRAM, ranks your fastest PCIe GPU as `CUDA0`, estimates how many MoE layers to offload, and generates the exact `models.ini` + launch config automatically.
 - **"`failed to allocate compute pp buffers` or `CUDA out of memory` when desktop apps/browsers are open."**

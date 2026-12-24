@@ -1,7 +1,9 @@
 *.bak
 *.bak*
 *.pyc
+*.tmp
 .DS_Store
+.wizard_active.pid
 __pycache__/
 config.local.json
 control_state.json
@@ -10,3 +12,4 @@ snapshots/
 sweep_results.csv
 sweep_results.json
 tuned_tiers.json
+wizard_state.json

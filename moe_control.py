@@ -37,6 +37,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import hw_detect as hw
+import setup_wizard as wiz
 
 ROOT_DIR = Path(__file__).resolve().parent
 SNAPSHOT_DIR = ROOT_DIR / "snapshots"
@@ -1336,6 +1337,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .shot-strip{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px} .shot-thumb{max-height:140px;border-radius:6px;border:1px solid var(--b);background:#000}
   .slot-pill{display:inline-flex;align-items:center;gap:8px;padding:4px 10px;border-radius:7px;background:var(--c2);border:1px solid var(--b);font-family:ui-monospace,monospace;font-size:12px}
 
+  .tabs{display:flex;gap:8px;padding:10px 20px 0;border-bottom:1px solid var(--b);background:#121620}
+  .tab-btn{border:0;border-bottom:2px solid transparent;border-radius:6px 6px 0 0;background:transparent;color:var(--m);padding:8px 14px;font-size:13px;font-weight:700;cursor:pointer}
+  .tab-btn.active{color:#fff;border-bottom-color:var(--a);background:var(--card)}
+  .tab-pane{display:none} .tab-pane.active{display:block}
+  .tbl{width:100%;border-collapse:collapse;font-size:12px;font-family:ui-monospace,monospace}
+  .tbl th,.tbl td{padding:7px 8px;border-bottom:1px solid var(--b);text-align:left}
+  .tbl th{color:var(--m);cursor:pointer;user-select:none} .tbl tr:hover{background:#1b2130}
+  .mcard-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+  .mcard{background:var(--c2);border:1px solid var(--b);border-radius:9px;padding:12px}
+  .pbar{width:100%;height:10px;background:#0b0e14;border-radius:6px;overflow:hidden;margin:6px 0}
+  .pbar>div{height:100%;background:var(--a);transition:width .3s}
+
   /* Custom informational tooltips (hover or click/focus) */
   [data-tip]{position:relative}
   .qtip{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:#263047;color:#9eb6e8;font-size:10px;font-weight:800;cursor:help;border:1px solid #3c4d73;flex-shrink:0}
@@ -1365,6 +1378,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span class="pill" id="pill-ram" data-tip="Available system RAM and current swap usage. Keeping swap low avoids slowdowns and desktop freezes.">RAM: ...</span>
   </div>
 </header>
+
+<nav class="tabs">
+  <button class="tab-btn active" id="tb-ctrl" onclick="showTab('ctrl')" data-tip="Live GPU/RAM telemetry, Single-Window Thinking & Screenshot Monitor, and Auto-Adaptive Router Control.">🎛 Control &amp; Monitor</button>
+  <button class="tab-btn" id="tb-wiz" onclick="showTab('wiz')" data-tip="One-click hardware/storage audit, model downloader (Standard / Uncensored / Custom), patched bel-server builder, and crash-resumable batch auto-tuner.">🚀 Setup Wizard</button>
+  <button class="tab-btn" id="tb-res" onclick="showTab('res')" data-tip="View all measured model speeds — Quick Breakdown cards in Easy Mode, or full sortable matrix + CSV/JSON export in Advanced Mode.">📊 Benchmark Results</button>
+</nav>
+
+<div class="tab-pane active" id="pane-ctrl">
 
 <div class="banner" id="welcome-banner">
   <div><strong>New here?</strong> You're in <strong>Easy Mode</strong> — pick a model &amp; preset below, click <strong>Auto-Configure &amp; Start</strong>, and this tool automatically tunes GPU splits, memory, and retries OOMs for you.</div>
@@ -1488,6 +1509,98 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="flex-between"><h2 style="margin:0">Auto-Tune Log &amp; Router Logs <span class="qtip" data-tip="Switch between the self-healing tuner's step-by-step decisions and raw llama-server/bel-server logs.">?</span></h2><div><button onclick="setLogMode('apply')">Auto-Tune</button> <button onclick="setLogMode('router')">Router Logs</button></div></div>
       <div class="log-box" id="log-box" style="margin-top:8px"></div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /pane-ctrl -->
+
+<div class="tab-pane" id="pane-wiz">
+  <div class="wrap" style="padding-bottom:24px;max-width:1100px;margin:0 auto">
+    <div class="banner" id="wiz-resume-bar" style="margin:0 0 12px;display:none">
+      <div id="wiz-resume-txt"></div>
+      <div style="display:flex;gap:6px"><button class="primary" onclick="startWizard(true)">▶ Resume Where I Left Off</button><button onclick="document.getElementById('wiz-resume-bar').style.display='none'">Start Fresh</button></div>
+    </div>
+
+    <div class="card" style="margin-bottom:12px">
+      <div class="flex-between">
+        <h2 style="margin:0">1. Pre-Flight Hardware, Storage &amp; Toolchain Doctor <span class="qtip" data-tip="Checks GPUs, VRAM, RAM, drive type (NVMe vs HDD), free disk space, and CUDA build tools before downloading anything.">?</span></h2>
+        <div style="display:flex;gap:6px">
+          <button onclick="loadWizard(true)" data-tip="Re-scan hardware and run a 1-second Hugging Face speed test for an accurate download ETA.">↻ Re-Scan + Speed Test</button>
+          <button onclick="installAutostart()" id="btn-autostart" data-tip="Install a lightweight systemd --user service so this dashboard and Tap Proxy automatically start when you log in.">⚙ Auto-Start on Login</button>
+        </div>
+      </div>
+      <div id="wiz-hw-summary" class="plan-box" style="margin-top:8px">Scanning hardware &amp; storage...</div>
+      <div id="wiz-warns" class="warn-banner" style="margin:8px 0 0;display:none"></div>
+    </div>
+
+    <div class="card" style="margin-bottom:12px">
+      <h2>2. Choose Models (Censored / Uncensored / Both / Custom) &amp; Engine <span class="qtip" data-tip="Pick which models to download & benchmark up front. Already-downloaded GGUFs are verified and skipped automatically.">?</span></h2>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+        <button onclick="pickCat('uncensored')" data-tip="Select recommended uncensored models that fit your hardware.">Uncensored</button>
+        <button onclick="pickCat('standard')" data-tip="Select standard (official stock) models that fit your hardware.">Standard (Stock)</button>
+        <button onclick="pickCat('both')" data-tip="Select both top uncensored and stock models that fit your hardware & disk.">Both</button>
+        <button onclick="pickCat('none')">Clear Selection</button>
+      </div>
+      <div class="mcard-grid" id="wiz-models"></div>
+
+      <div class="row" style="margin-top:12px">
+        <div><label>Models Storage Folder <span class="qtip" data-tip="Where GGUF files will be downloaded. Put this on an NVMe or SATA SSD for best speed.">?</span></label><input type="text" id="w-mdir" value="~/llama_models" onchange="loadWizard(false)"/></div>
+        <div><label>Engine Source <span class="qtip" data-tip="Build our patched Betelgeuse fork (workbench-tuned, recommended), official Betelgeuse, stock llama.cpp, or reuse your existing binary.">?</span></label>
+          <select id="w-eng" onchange="refreshWizEta()">
+            <option value="existing">Use Existing Configured Binary (fastest)</option>
+            <option value="betelgeuse_tuned">Build Patched Betelgeuse (workbench-tuned · recommended)</option>
+            <option value="betelgeuse_upstream">Build Official Betelgeuse (main)</option>
+            <option value="llama_cpp">Build Stock llama.cpp</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div><label>Custom GGUF URL or Local Path (optional) <span class="qtip" data-tip="Paste any direct Hugging Face .gguf URL or local file path to include in download & auto-tuning.">?</span></label><input type="text" id="w-custom" placeholder="https://huggingface.co/.../model.gguf or /path/to/model.gguf" oninput="refreshWizEta()"/></div>
+        <div><label>Vision Projector <span class="qtip" data-tip="Q8_0 (0.59 GiB) is near-lossless and saves 275 MiB VRAM; BF16 (0.86 GiB) is full precision.">?</span></label>
+          <select id="w-mmproj" onchange="refreshWizEta()">
+            <option value="qwen4-mmproj-q8">Qwen4 Vision Q8_0 (0.59 GiB · recommended)</option>
+            <option value="qwen4-mmproj-bf16">Qwen4 Vision BF16 (0.86 GiB)</option>
+            <option value="">None (Text Only)</option>
+          </select>
+        </div>
+      </div>
+      <div class="toggle-row" data-tip="Runs moe_sweeper.py across every selected model right after download so all models are pre-tuned before you chat. Safe to pause/resume anytime."><label for="w-sweep">Auto-tune all selected models immediately after setup (64K, 128K, 256K)</label><input type="checkbox" id="w-sweep" checked onchange="refreshWizEta()"/></div>
+
+      <div id="wiz-eta" class="warn-banner" style="margin:10px 0">Select at least one model to see storage &amp; time estimate.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="primary" id="btn-wiz-go" style="flex:1;padding:11px" onclick="startWizard(false)" data-tip="Begins resumable download, optional build, and zero-swap auto-tuning. Progress is checkpointed after every step.">🚀 Start One-Click Setup &amp; Auto-Tune</button>
+        <button class="danger" id="btn-wiz-stop" onclick="cancelWizard()" style="display:none" data-tip="Safely pauses the wizard and saves checkpoint so you can resume later.">■ Pause / Cancel</button>
+      </div>
+      <div class="pbar"><div id="wiz-pbar" style="width:0%"></div></div>
+      <div class="hint" id="wiz-phase">Idle</div>
+      <div class="log-box" id="wiz-log" style="margin-top:8px;height:180px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="tab-pane" id="pane-res">
+  <div class="wrap" style="padding-bottom:24px;max-width:1200px;margin:0 auto">
+    <div class="card">
+      <div class="flex-between" style="margin-bottom:10px">
+        <h2 style="margin:0">Measured Benchmark Breakdown <span class="qtip" data-tip="Easy Mode shows simple traffic-light cards; switch to Advanced Mode in the header for the full sortable matrix and CSV/JSON export.">?</span></h2>
+        <div style="display:flex;gap:6px">
+          <button onclick="loadBenchmarks()">↻ Refresh</button>
+          <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button>⬇ Export CSV</button></a>
+          <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button>⬇ Export JSON</button></a>
+        </div>
+      </div>
+      <div class="easy-only">
+        <div class="mcard-grid" id="res-quick"></div>
+      </div>
+      <div class="adv-only" style="overflow-x:auto">
+        <table class="tbl" id="res-table">
+          <thead><tr>
+            <th>Model</th><th>Ctx</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Deep Dec</th><th>Vision</th><th>Swap (MB)</th><th>G0/G1 Free</th><th>KV</th><th>Offload</th><th>Load</th><th>MTP</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
@@ -1766,6 +1879,137 @@ async function init(){
   document.querySelectorAll('select,input').forEach(e=>e.addEventListener('input', refreshPlan));
   refreshPlan(); poll(); pollMonitor(); setInterval(poll, 2000);
 }
+
+let wizAudit = null;
+function showTab(name){
+  ['ctrl','wiz','res'].forEach(t => {
+    document.getElementById('pane-'+t).classList.toggle('active', t===name);
+    document.getElementById('tb-'+t).classList.toggle('active', t===name);
+  });
+  if(name==='wiz' && !wizAudit) loadWizard(false);
+  if(name==='res') loadBenchmarks();
+}
+
+async function loadWizard(probeNet){
+  const mdir = document.getElementById('w-mdir').value || '~/llama_models';
+  const r = await api(`/api/wizard/preflight?models_dir=${encodeURIComponent(mdir)}&probe_net=${probeNet?1:0}`);
+  wizAudit = r;
+  const gtxt = (r.gpus||[]).length ? r.gpus.map(g=>`GPU${g.index} ${g.name} (${g.free_mib}/${g.total_mib} MiB)`).join(', ') : (r.gpu_error || 'None detected');
+  document.getElementById('wiz-hw-summary').textContent =
+`GPUs      : ${gtxt} (CUDA arch: ${r.cuda_arches})
+RAM       : ${r.ram_avail_gb} GiB free / ${r.ram_total_gb} GiB total | CPU cores: ~${r.cpu_phys_est}
+Storage   : ${r.storage.free_gb} GiB free / ${r.storage.total_gb} GiB on ${r.storage.drive_type} (${r.storage.path})
+BuildTools: git=${r.toolchain.tools.git?'✓':'✗'} cmake=${r.toolchain.tools.cmake?'✓':'✗'} nvcc=${r.toolchain.tools.nvcc?'✓':'✗'} g++=${r.toolchain.tools['g++']?'✓':'✗'}${r.net_mb_s?' | Net: '+r.net_mb_s+' MB/s':''}`;
+  const wb = document.getElementById('wiz-warns');
+  if((r.warnings||[]).length){ wb.style.display='block'; wb.textContent = r.warnings.join(' | '); } else { wb.style.display='none'; }
+  const rb = document.getElementById('wiz-resume-bar');
+  if(r.resumable){
+    rb.style.display='flex';
+    document.getElementById('wiz-resume-txt').innerHTML = `<strong>Interrupted setup found</strong> (${r.resumable.done_steps}/${r.resumable.total_steps} steps done, phase: <code>${esc(r.resumable.phase)}</code>).`;
+  } else { rb.style.display='none'; }
+  document.getElementById('btn-autostart').textContent = r.autostart_installed ? '✓ Login Auto-Start Enabled' : '⚙ Auto-Start on Login';
+
+  const box = document.getElementById('wiz-models');
+  box.innerHTML = (r.models||[]).map(m => {
+    const ok = m.fits_hw && m.fits_disk;
+    const badge = m.category === 'uncensored' ? '<span class="badge thinking">Uncensored</span>' : '<span class="badge answering">Standard</span>';
+    return `<label class="mcard" style="display:block;cursor:pointer;opacity:${ok?1:.68}" data-tip="${esc(m.best_for)}">
+      <div class="flex-between"><strong><input type="checkbox" class="w-mcb" value="${esc(m.id)}" ${ok && m.id==='qwen4-35b-heretic-v3-q4'?'checked':''} onchange="refreshWizEta()" style="width:auto;margin-right:6px"/>${esc(m.name)}</strong>${badge}</div>
+      <div class="hint" style="margin-top:5px">${m.size_gb} GiB · min ${m.min_vram_gb}G VRAM / ${m.min_ram_gb}G RAM · ${m.supports_vision?'Vision ✓':'Text only'}</div>
+      <div class="hint" style="color:${ok?'var(--g)':'var(--am)'}">${esc(m.fit_note)}</div>
+    </label>`;
+  }).join('');
+  refreshWizEta();
+}
+
+function pickCat(cat){
+  if(!wizAudit) return;
+  document.querySelectorAll('.w-mcb').forEach(cb => {
+    const m = (wizAudit.models||[]).find(x=>x.id===cb.value);
+    if(!m) return;
+    if(cat==='none') cb.checked = false;
+    else if(cat==='both') cb.checked = m.fits_hw && m.fits_disk && (m.id==='qwen4-35b-heretic-v3-q4' || m.id==='qwen4-35b-stock');
+    else cb.checked = m.category===cat && m.fits_hw && m.fits_disk && m.size_gb <= 35;
+  });
+  refreshWizEta();
+}
+
+function getWizReq(){
+  const mids = Array.from(document.querySelectorAll('.w-mcb:checked')).map(c=>c.value);
+  const cu = (document.getElementById('w-custom').value||'').trim();
+  const mm = document.getElementById('w-mmproj').value;
+  return {
+    model_ids: mids, custom_urls: cu ? [cu] : [],
+    models_dir: document.getElementById('w-mdir').value || '~/llama_models',
+    engine_choice: document.getElementById('w-eng').value,
+    include_vision: !!mm, mmproj_id: mm,
+    run_sweep: document.getElementById('w-sweep').checked,
+    tiers: ['64k','128k','256k'],
+    net_mb_s: wizAudit ? wizAudit.net_mb_s : 0,
+  };
+}
+
+async function refreshWizEta(){
+  const r = await api('/api/wizard/estimate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(getWizReq())});
+  const el = document.getElementById('wiz-eta');
+  el.textContent = r.warning_text + (r.disk_ok ? '' : ' [BLOCKED: NOT ENOUGH FREE DISK SPACE]');
+  el.style.borderColor = r.disk_ok ? '#7d5d1e' : 'var(--r)';
+  document.getElementById('btn-wiz-go').disabled = !r.disk_ok || (r.selected_models.length + r.custom_urls.length === 0);
+}
+
+async function startWizard(resume){
+  const r = await api('/api/wizard/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({resume:!!resume, req:getWizReq()})});
+  if(!r.ok) alert(r.error||'Failed to start wizard');
+  pollWizard();
+}
+async function cancelWizard(){ await api('/api/wizard/cancel',{method:'POST'}); }
+async function installAutostart(){
+  const r = await api('/api/autostart',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  alert(r.ok ? r.message : ('Error: '+r.error));
+  if(r.ok) document.getElementById('btn-autostart').textContent = '✓ Login Auto-Start Enabled';
+}
+
+async function pollWizard(){
+  try{
+    const s = await api('/api/wizard/status');
+    document.getElementById('wiz-pbar').style.width = (s.pct||0)+'%';
+    document.getElementById('wiz-phase').textContent = `${s.phase} (${s.pct||0}%)`;
+    document.getElementById('btn-wiz-stop').style.display = s.busy ? 'inline-block' : 'none';
+    updatePaneText(document.getElementById('wiz-log'), (s.logs||[]).join('\n'));
+    if(s.busy) setTimeout(pollWizard, 1500);
+  }catch(e){}
+}
+
+async function loadBenchmarks(){
+  const r = await api('/api/benchmarks');
+  const q = document.getElementById('res-quick');
+  if(!(r.quick||[]).length){
+    q.innerHTML = '<div class="hint">No benchmark results yet. Run the Setup Wizard or moe_sweeper.py to measure your models.</div>';
+  } else {
+    q.innerHTML = r.quick.map(x => `<div class="mcard">
+      <div class="flex-between"><strong>${esc(x.model_id)}</strong><span class="badge ${x.swap_safe?'answering':'error'}">${x.swap_safe?'Zero Swap ✓':'Swap '+x.swap_mb+'M'}</span></div>
+      <div class="hint" style="margin:6px 0">Best Window: <strong>${(x.best_ctx/1024).toFixed(0)}K</strong> (${esc(x.kv)}) · Rating: <strong>${esc(x.rating)}</strong></div>
+      <div style="font-size:12.5px">Reading: <strong>${esc(x.reading)}</strong> · Typing: <strong>${esc(x.typing)}</strong>${x.deep_typing?' (deep: '+esc(x.deep_typing)+')':''}</div>
+      <div class="hint">Vision: ${esc(x.vision)} · MTP: ${x.mtp?'ON':'OFF'}</div>
+      <button class="primary" style="width:100%;margin-top:8px" onclick="selectFromBench('${esc(x.model_id)}', ${x.best_ctx})">Use This Model</button>
+    </div>`).join('');
+  }
+  const tb = document.querySelector('#res-table tbody');
+  tb.innerHTML = (r.extensive||[]).map(x => `<tr>
+    <td>${esc(x.model_id)}</td><td>${(x.ctx/1024).toFixed(0)}K</td><td><strong>${x.pp_tps||'-'}</strong></td><td><strong>${x.dec_tps||'-'}</strong></td>
+    <td>${x.deep_dec_tps||'-'}</td><td>${x.img_pp_ms?(x.img_pp_ms/1000).toFixed(1)+'s':'-'}</td><td>${x.swap_mb}</td>
+    <td>${x.g0_free!==''?x.g0_free+'/'+x.g1_free:'-'}</td><td>${esc(x.kv)}</td><td>${x.ncmoe}L</td><td>${esc(x.load_mode)}</td><td>${x.mtp?'ON':'OFF'}</td>
+  </tr>`).join('');
+}
+
+function selectFromBench(mid, ctx){
+  showTab('ctrl');
+  const sel = document.getElementById('c-model');
+  if(Array.from(sel.options).some(o=>o.value===mid)) sel.value = mid;
+  if(ctx) selectCtx(ctx);
+  refreshPlan();
+}
+
 init();
 </script></body></html>"""
 
@@ -1843,6 +2087,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", mime)
             self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(raw)))
             self.end_headers(); self.wfile.write(raw)
+        elif u.path == "/api/wizard/preflight":
+            from urllib.parse import unquote
+            qs = dict(p.split("=", 1) for p in (u.query or "").split("&") if "=" in p)
+            mdir = unquote(qs.get("models_dir", "~/llama_models"))
+            pnet = qs.get("probe_net") == "1"
+            self._json(wiz.preflight_audit(mdir, probe_net=pnet))
+        elif u.path == "/api/wizard/status":
+            self._json(wiz.WIZARD.snapshot())
+        elif u.path == "/api/benchmarks":
+            self._json(wiz.build_benchmark_report())
+        elif u.path == "/api/benchmarks/export.csv":
+            raw = wiz.export_benchmarks_csv().encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self._sec_headers(); self.send_header("Content-Length", str(len(raw)))
+            self.end_headers(); self.wfile.write(raw)
+        elif u.path == "/api/benchmarks/export.json":
+            self._json(wiz.build_benchmark_report())
         else:
             self.send_error(404)
 
@@ -1878,6 +2139,17 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/traces/pause":
             paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
             self._json({"ok": True, "paused": paused})
+        elif p == "/api/wizard/estimate":
+            self._json(wiz.estimate_wizard_plan(body))
+        elif p == "/api/wizard/start":
+            ok, msg = wiz.WIZARD.start(body.get("req") or {}, resume=bool(body.get("resume", False)))
+            self._json({"ok": ok, "error": "" if ok else msg})
+        elif p == "/api/wizard/cancel":
+            wiz.WIZARD.cancel()
+            self._json({"ok": True})
+        elif p == "/api/autostart":
+            ok, msg = wiz.install_autostart_unit(UI_PORT, TAP_PORT)
+            self._json({"ok": ok, "message": msg if ok else "", "error": "" if ok else msg})
         else:
             self.send_error(404)
 

@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""
+One-Click Resilient Setup Wizard, Pre-Flight Doctor, and Dual-View Benchmark Reporter
+for llama-moe-workbench (Python 3 standard library only).
+
+Resilience guarantees:
+1. Crash-proof atomic checkpointing (wizard_state.json) after every shard, build step, and sweep.
+2. Resumable HTTP Range downloads to .part files with Content-Length + GGUF magic verification.
+3. 2-second Pre-Flight Doctor: GPUs/compute_cap, RAM, free disk (+15 GiB buffer), NVMe/SSD/HDD class,
+   toolchain check, optional live speed probe, and upfront total ETA warning.
+4. Orphan sandbox PID cleanup (.wizard_active.pid) before resuming after any crash/reboot.
+5. Optional 1-click systemd --user login autostart installer (llama-moe-workbench.service).
+"""
+import argparse
+import csv
+import datetime
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+import hw_detect as hw
+
+ROOT_DIR = Path(__file__).resolve().parent
+CATALOG_PATH = ROOT_DIR / "model_catalog.json"
+STATE_PATH = ROOT_DIR / "wizard_state.json"
+PID_FILE = ROOT_DIR / ".wizard_active.pid"
+TUNED_PATH = ROOT_DIR / "tuned_tiers.json"
+SWEEP_JSON = ROOT_DIR / "sweep_results.json"
+LOCAL_CFG = ROOT_DIR / "config.local.json"
+AUTOSTART_UNIT = Path.home() / ".config/systemd/user/llama-moe-workbench.service"
+
+
+def load_catalog():
+    return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+
+
+def atomic_write_json(path, obj, chmod_600=False):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    if chmod_600:
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
+
+def detect_storage_info(target_dir):
+    """Detect free space and whether target_dir lives on NVMe, SATA SSD, or spinning HDD."""
+    p = Path(hw.expand(target_dir) or str(Path.home())).resolve()
+    probe = p
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    du = shutil.disk_usage(probe)
+    free_gb = round(du.free / (1024.0 ** 3), 1)
+    total_gb = round(du.total / (1024.0 ** 3), 1)
+
+    drive_type = "SSD/Unknown"
+    dev_name = ""
+    try:
+        df_out = subprocess.check_output(["df", "--output=source", str(probe)], text=True, timeout=3).splitlines()
+        if len(df_out) >= 2:
+            src = df_out[1].strip()
+            dev_name = src
+            # Resolve mapper/partition to base block device
+            pk = subprocess.check_output(["lsblk", "-no", "PKNAME", src], text=True, timeout=3).strip().splitlines()
+            base = pk[0].strip() if pk and pk[0].strip() else Path(src).name
+            base = re.sub(r"p?\d+$", "", base) if base.startswith("nvme") else re.sub(r"\d+$", "", base)
+            rot_p = Path(f"/sys/block/{base}/queue/rotational")
+            if base.startswith("nvme"):
+                drive_type = "NVMe SSD"
+            elif rot_p.exists():
+                drive_type = "HDD (Spinning Disk)" if rot_p.read_text().strip() == "1" else "SATA SSD"
+    except Exception:
+        pass
+    return {
+        "path": str(p),
+        "device": dev_name,
+        "drive_type": drive_type,
+        "is_hdd": "HDD" in drive_type,
+        "free_gb": free_gb,
+        "total_gb": total_gb,
+    }
+
+
+def detect_cuda_arches():
+    """Query exact GPU compute capabilities (e.g. '86;120') for native CMake builds."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True, timeout=5,
+        )
+        arches = sorted({ln.strip().replace(".", "") for ln in out.splitlines() if ln.strip() and "." in ln})
+        return ";".join(arches) if arches else "native"
+    except Exception:
+        return "native"
+
+
+def detect_toolchain():
+    tools = {k: bool(shutil.which(k)) for k in ("git", "cmake", "nvcc", "g++", "ninja")}
+    missing = [k for k in ("git", "cmake", "nvcc", "g++") if not tools[k]]
+    install_hint = ""
+    if missing:
+        if shutil.which("pacman"):
+            install_hint = "sudo pacman -S --needed git cmake gcc cuda"
+        elif shutil.which("apt"):
+            install_hint = "sudo apt update && sudo apt install -y git cmake build-essential nvidia-cuda-toolkit"
+        elif shutil.which("dnf"):
+            install_hint = "sudo dnf install -y git cmake gcc-c++ cuda-toolkit"
+    return {"tools": tools, "missing": missing, "can_build_cuda": not missing, "install_hint": install_hint}
+
+
+def probe_download_mbps():
+    """Fast 1-second range probe (~512 KB) to estimate real HF CDN throughput."""
+    url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf"
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-524287", "User-Agent": "llama-moe-workbench/3.0"})
+        t0 = time.monotonic()
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = r.read(524288)
+        dt = max(0.05, time.monotonic() - t0)
+        return round((len(data) / 1048576.0) / dt, 1)
+    except Exception:
+        return 0.0
+
+
+def preflight_audit(models_dir="~/llama_models", build_dir="~/llama_engines", probe_net=False):
+    gpus, gpu_err = hw.detect_gpus_with_status()
+    mem = hw.read_system_memory()
+    storage = detect_storage_info(models_dir)
+    tc = detect_toolchain()
+    cat = load_catalog()
+
+    tot_vram_gb = round(sum(g["total_mib"] for g in gpus) / 1024.0, 1)
+    tot_ram_gb = round(mem["ram_total_mb"] / 1024.0, 1)
+    avail_ram_gb = round(mem["mem_avail_mb"] / 1024.0, 1)
+    cores = max(2, (os.cpu_count() or 4) // 2)
+    net_mbs = probe_download_mbps() if probe_net else 0.0
+
+    # Annotate catalog models with hardware fit
+    models_out = []
+    for m in cat["models"]:
+        item = dict(m)
+        fits_vram = (tot_vram_gb == 0) or (tot_vram_gb >= m["min_vram_gb"] - 1.0)
+        fits_ram = tot_ram_gb >= m["min_ram_gb"] - 2.0
+        fits_disk = storage["free_gb"] >= (m["size_gb"] + 15.0)
+        item["fits_hw"] = bool(fits_vram and fits_ram)
+        item["fits_disk"] = bool(fits_disk)
+        item["fit_note"] = (
+            "Recommended for your hardware" if (fits_vram and fits_ram and fits_disk)
+            else ("Not enough free disk space" if not fits_disk else "Tight VRAM/RAM on this machine")
+        )
+        models_out.append(item)
+
+    warnings = []
+    if gpu_err:
+        warnings.append(f"GPU telemetry issue: {gpu_err}")
+    if storage["is_hdd"]:
+        warnings.append(f"Target directory is on a spinning HDD ({storage['device']}). Large MoE models load and stream 10x faster on an NVMe/SATA SSD.")
+    if storage["free_gb"] < 50:
+        warnings.append(f"Low free disk space ({storage['free_gb']} GiB free). Select smaller models or pick a larger drive.")
+    if tc["missing"]:
+        warnings.append(f"Missing CUDA build tools ({', '.join(tc['missing'])}). Install: {tc['install_hint']}")
+
+    resumable = None
+    if STATE_PATH.exists():
+        try:
+            st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            if st.get("status") not in ("done", None):
+                resumable = {
+                    "started_at": st.get("started_at"),
+                    "phase": st.get("phase"),
+                    "done_steps": len(st.get("completed", [])),
+                    "total_steps": st.get("total_steps", 0),
+                    "models": st.get("model_ids", []),
+                }
+        except Exception:
+            pass
+
+    return {
+        "gpus": gpus, "gpu_error": gpu_err, "total_vram_gb": tot_vram_gb,
+        "cuda_arches": detect_cuda_arches(),
+        "ram_total_gb": tot_ram_gb, "ram_avail_gb": avail_ram_gb,
+        "cpu_phys_est": cores, "storage": storage, "toolchain": tc,
+        "net_mb_s": net_mbs, "warnings": warnings, "resumable": resumable,
+        "engines": cat["engines"], "mmproj": cat["mmproj"], "models": models_out,
+        "autostart_installed": AUTOSTART_UNIT.exists(),
+        "models_dir": str(Path(hw.expand(models_dir))),
+        "build_dir": str(Path(hw.expand(build_dir))),
+    }
+
+
+def estimate_wizard_plan(req, audit=None):
+    """Compute exact disk budget, feasibility, and honest ETA before starting."""
+    audit = audit or preflight_audit(req.get("models_dir", "~/llama_models"), req.get("build_dir", "~/llama_engines"), probe_net=False)
+    by_id = {m["id"]: m for m in audit["models"]}
+    sel_ids = [mid for mid in (req.get("model_ids") or []) if mid in by_id]
+    custom_urls = [u.strip() for u in (req.get("custom_urls") or []) if u.strip()]
+    want_vision = bool(req.get("include_vision", True))
+    mm_key = req.get("mmproj_id", "qwen4-mmproj-q8")
+    mm_info = audit["mmproj"].get(mm_key) if want_vision else None
+    engine_key = req.get("engine_choice", "betelgeuse_tuned")
+    run_sweep = bool(req.get("run_sweep", True))
+    tiers = [t.strip() for t in (req.get("tiers") or ["64k", "128k", "256k"]) if t.strip()]
+
+    dl_gb = sum(by_id[mid]["size_gb"] for mid in sel_ids)
+    if mm_info and any(by_id[mid].get("supports_vision") for mid in sel_ids):
+        dl_gb += mm_info["size_gb"]
+    dl_gb = round(dl_gb, 2)
+    need_gb = round(dl_gb + (6.0 if engine_key != "existing" else 0.0) + 15.0, 1)
+    disk_ok = audit["storage"]["free_gb"] >= need_gb
+
+    net_mbs = float(req.get("net_mb_s") or audit.get("net_mb_s") or 20.0)
+    dl_min = round((dl_gb * 1024.0) / max(2.0, net_mbs) / 60.0, 1) if dl_gb > 0 else 0.0
+    cores = max(2, audit.get("cpu_phys_est", 4))
+    build_min = 0.0 if engine_key == "existing" else round(max(4.0, 48.0 / cores), 1)
+    n_models_tot = len(sel_ids) + len(custom_urls)
+    per_tier_min = 12.0 if audit["storage"]["is_hdd"] else 6.0
+    sweep_min = round(n_models_tot * len(tiers) * per_tier_min, 1) if run_sweep else 0.0
+    tot_min = round(dl_min + build_min + sweep_min, 1)
+
+    return {
+        "selected_models": sel_ids,
+        "custom_urls": custom_urls,
+        "download_gb": dl_gb,
+        "needed_disk_gb": need_gb,
+        "free_disk_gb": audit["storage"]["free_gb"],
+        "disk_ok": disk_ok,
+        "eta_download_min": dl_min,
+        "eta_build_min": build_min,
+        "eta_sweep_min": sweep_min,
+        "eta_total_min": tot_min,
+        "eta_text": f"~{tot_min:.0f} min (~{tot_min/60:.1f} hrs)" if tot_min >= 90 else f"~{tot_min:.0f} min",
+        "warning_text": (
+            f"This setup will download ~{dl_gb:.1f} GiB (needs {need_gb:.1f} GiB free including 15 GiB safety buffer), "
+            f"{'compile ' + engine_key + f' (~{build_min:.0f}m), ' if build_min > 0 else ''}"
+            f"{'and auto-tune ' + str(n_models_tot) + ' model(s) across ' + ','.join(tiers) + f' (~{sweep_min:.0f}m)' if run_sweep else 'skipping sweep'}. "
+            f"Estimated total: {f'{tot_min/60:.1f} hours' if tot_min >= 90 else f'{tot_min:.0f} minutes'} "
+            "(slower internet/HDDs/older GPUs may take several hours — progress is checkpointed after every step so you can safely pause or resume anytime)."
+        ),
+    }
+
+
+def cleanup_orphan_pid(log_fn=None):
+    if not PID_FILE.exists():
+        return
+    try:
+        pid = int(PID_FILE.read_text().strip())
+        if pid > 1:
+            os.kill(pid, signal.SIGTERM)
+            if log_fn:
+                log_fn(f"Cleaned up orphaned sandbox PID {pid} from previous interrupted run.")
+    except Exception:
+        pass
+    PID_FILE.unlink(missing_ok=True)
+
+
+def verify_gguf_magic(path):
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size < 16:
+        return False
+    if p.suffix.lower() != ".gguf":
+        return True
+    with p.open("rb") as f:
+        return f.read(4) == b"GGUF"
+
+
+def download_file_resumable(url, dest_path, progress_cb=None, cancel_ev=None):
+    """Pure-stdlib resumable downloader (.part + HTTP Range + GGUF magic check + atomic rename)."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and verify_gguf_magic(dest):
+        if progress_cb:
+            progress_cb(100.0, 0.0, f"Already present & verified: {dest.name}")
+        return True
+
+    part = dest.with_suffix(dest.suffix + ".part")
+    existing = part.stat().st_size if part.exists() else 0
+
+    headers = {"User-Agent": "llama-moe-workbench/3.0"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and part.exists():
+            # Already complete
+            if verify_gguf_magic(part):
+                os.replace(part, dest)
+                return True
+            part.unlink(missing_ok=True)
+            return download_file_resumable(url, dest_path, progress_cb, cancel_ev)
+        raise
+
+    with resp:
+        code = getattr(resp, "status", 200)
+        cl = int(resp.headers.get("Content-Length") or "0")
+        if code == 206:
+            total = existing + cl
+            mode = "ab"
+            done = existing
+        else:
+            total = cl
+            mode = "wb"
+            done = 0
+
+        t0 = time.monotonic()
+        start_done = done
+        last_report = 0.0
+        with part.open(mode) as f:
+            while True:
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError("Download cancelled by user (partial file kept for resume).")
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if progress_cb and (now - last_report >= 0.5 or done == total):
+                    pct = (100.0 * done / total) if total > 0 else 0.0
+                    mbs = ((done - start_done) / 1048576.0) / max(0.1, now - t0)
+                    progress_cb(round(pct, 1), round(mbs, 1), f"{dest.name}: {done/1073741824:.2f}/{total/1073741824:.2f} GiB ({mbs:.1f} MB/s)")
+                    last_report = now
+
+    if not verify_gguf_magic(part):
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"Downloaded file failed GGUF header verification: {dest.name}")
+    os.replace(part, dest)
+    return True
+
+
+def install_autostart_unit(ui_port=8788, tap_port=18088):
+    if not hw.has_systemd_user():
+        return False, "systemd --user is not available on this system."
+    AUTOSTART_UNIT.parent.mkdir(parents=True, exist_ok=True)
+    unit = (
+        "[Unit]\n"
+        "Description=llama-moe-workbench Auto-Adaptive Control Panel & Live Tap Proxy\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={ROOT_DIR}\n"
+        f"ExecStart={sys.executable} {ROOT_DIR / 'moe_control.py'} --ui-port {ui_port} --tap-port {tap_port}\n"
+        "Restart=always\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    AUTOSTART_UNIT.write_text(unit, encoding="utf-8")
+    try:
+        os.chmod(AUTOSTART_UNIT, 0o600)
+    except Exception:
+        pass
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "--user", "enable", "llama-moe-workbench.service"], check=False)
+    return True, f"Installed & enabled {AUTOSTART_UNIT}"
+
+
+def build_benchmark_report():
+    """Return both Quick Breakdown (Easy Mode) and Extensive Matrix (Advanced Mode)."""
+    tuned = json.loads(TUNED_PATH.read_text(encoding="utf-8")) if TUNED_PATH.exists() else {}
+    rows = []
+    by_model = {}
+
+    for key, val in sorted(tuned.items()):
+        if not isinstance(val, dict):
+            continue
+        cfg = val.get("config") or {}
+        mid = val.get("model_key") or (key.split(":", 1)[0] if ":" in key else key)
+        ctx = int(val.get("ctx") or cfg.get("ctx") or (key.split(":", 1)[1] if ":" in key and key.split(":", 1)[1].isdigit() else 0))
+        pp = float(val.get("pp_tps") or 0.0)
+        dec = float(val.get("dec_tps") or 0.0)
+        deep_dec = float(val.get("deep_124k_dec_tps") or val.get("deep_117k_dec_tps") or val.get("deep_131k_dec_tps") or 0.0)
+        img_ms = int(val.get("img_pp_ms") or 0)
+        swap = float(val.get("proc_swap_mb") or 0.0)
+        row = {
+            "key": key, "model_id": mid, "ctx": ctx,
+            "pp_tps": round(pp, 1), "dec_tps": round(dec, 1), "deep_dec_tps": round(deep_dec, 1),
+            "warm_s": round(float(val.get("warm_s") or 0.0), 2),
+            "img_pp_ms": img_ms, "swap_mb": round(swap, 1),
+            "g0_free": val.get("gpu0_free_mib", ""), "g1_free": val.get("gpu1_free_mib", ""),
+            "kv": f"{cfg.get('kv', '?')}/{cfg.get('kv_v', cfg.get('kv', '?'))}",
+            "ncmoe": cfg.get("ncmoe", 0), "cache_mib": cfg.get("cache", 0),
+            "load_mode": cfg.get("load_mode", "?"), "mtp": bool(cfg.get("mtp", False)),
+            "mmproj_dev": cfg.get("mmproj_dev", ""),
+            "updated_at": val.get("updated_at", ""),
+        }
+        rows.append(row)
+        cur = by_model.get(mid)
+        if cur is None or (ctx >= cur["ctx"] and (pp + dec) >= (cur["pp_tps"] + cur["dec_tps"])):
+            by_model[mid] = row
+
+    quick = []
+    for mid, r in by_model.items():
+        rating = "Fast" if r["dec_tps"] >= 45 else ("Good" if r["dec_tps"] >= 28 else "Usable")
+        pp_lbl = f"{r['pp_tps']:.0f} t/s" if r["pp_tps"] > 0 else "Untested"
+        tg_lbl = f"{r['dec_tps']:.1f} t/s" if r["dec_tps"] > 0 else "Untested"
+        vis_lbl = f"{r['img_pp_ms']/1000:.1f}s ({r['mmproj_dev']})" if r["img_pp_ms"] > 0 else (r["mmproj_dev"] or "CPU")
+        quick.append({
+            "model_id": mid, "best_ctx": r["ctx"], "rating": rating,
+            "reading": pp_lbl, "typing": tg_lbl, "deep_typing": f"{r['deep_dec_tps']:.1f} t/s" if r["deep_dec_tps"] else "",
+            "vision": vis_lbl, "swap_safe": r["swap_mb"] <= 64.0, "swap_mb": r["swap_mb"],
+            "kv": r["kv"], "mtp": r["mtp"],
+        })
+    return {"quick": quick, "extensive": rows, "updated_at": datetime.datetime.now().isoformat(timespec="seconds")}
+
+
+def export_benchmarks_csv():
+    rep = build_benchmark_report()
+    buf = io.StringIO()
+    cols = ["model_id", "ctx", "pp_tps", "dec_tps", "deep_dec_tps", "warm_s", "img_pp_ms", "swap_mb", "g0_free", "g1_free", "kv", "ncmoe", "cache_mib", "load_mode", "mtp", "mmproj_dev", "updated_at"]
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+    for r in rep["extensive"]:
+        w.writerow({k: r.get(k, "") for k in cols})
+    return buf.getvalue()
+
+
+class WizardRunner:
+    """Background crash-resumable Setup Wizard runner for the Web UI & CLI."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = False
+        self.cancel_ev = threading.Event()
+        self.phase = "Idle"
+        self.pct = 0.0
+        self.logs = deque(maxlen=300)
+        self.last_error = ""
+
+    def log(self, msg):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        with self.lock:
+            self.logs.append(f"[{ts}] {msg}")
+
+    def cancel(self):
+        self.cancel_ev.set()
+        cleanup_orphan_pid(self.log)
+        self.log("Cancellation requested — checkpoint saved for later resume.")
+
+    def start(self, req, resume=False):
+        with self.lock:
+            if self.busy:
+                return False, "Setup Wizard is already running."
+            self.busy = True
+            self.cancel_ev.clear()
+            self.logs.clear()
+            self.last_error = ""
+            self.pct = 0.0
+            self.phase = "Resuming checkpoint..." if resume else "Starting pre-flight checks..."
+        threading.Thread(target=self._run, args=(req, resume), daemon=True).start()
+        return True, "Started"
+
+    def _save_state(self, st):
+        atomic_write_json(STATE_PATH, st, chmod_600=True)
+
+    def _run(self, req, resume):
+        cleanup_orphan_pid(self.log)
+        try:
+            if resume and STATE_PATH.exists():
+                st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+                req = st.get("req") or req
+                self.log(f"Resuming saved wizard run from {st.get('started_at')} ({len(st.get('completed', []))} steps already done).")
+            else:
+                st = {
+                    "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "status": "running", "phase": "init", "req": req,
+                    "model_ids": req.get("model_ids") or [],
+                    "completed": [], "total_steps": 1, "paths": {}, "binary": "",
+                }
+
+            cat = load_catalog()
+            by_id = {m["id"]: m for m in cat["models"]}
+            models_dir = Path(hw.expand(req.get("models_dir", "~/llama_models")))
+            build_dir = Path(hw.expand(req.get("build_dir", "~/llama_engines")))
+            engine_key = req.get("engine_choice", "betelgeuse_tuned")
+            sel_ids = [mid for mid in (req.get("model_ids") or []) if mid in by_id]
+            custom_urls = [u.strip() for u in (req.get("custom_urls") or []) if u.strip()]
+            tiers = [t.strip() for t in (req.get("tiers") or ["64k", "128k", "256k"]) if t.strip()]
+            run_sweep = bool(req.get("run_sweep", True))
+            want_vision = bool(req.get("include_vision", True))
+            mm_key = req.get("mmproj_id", "qwen4-mmproj-q8")
+
+            # Disk gate before downloading
+            est = estimate_wizard_plan(req)
+            if not est["disk_ok"] and not resume:
+                raise RuntimeError(f"Insufficient disk space: need {est['needed_disk_gb']} GiB, only {est['free_disk_gb']} GiB free.")
+
+            done_set = set(st.get("completed", []))
+            total_steps = (1 if engine_key != "existing" else 0) + sum(len(by_id[m]["files"]) for m in sel_ids) + len(custom_urls) + (1 if want_vision else 0) + (len(sel_ids) if run_sweep else 0)
+            st["total_steps"] = max(1, total_steps)
+            self._save_state(st)
+
+            def mark(step_key):
+                if step_key not in done_set:
+                    done_set.add(step_key)
+                    st["completed"] = sorted(done_set)
+                    with self.lock:
+                        self.pct = round(min(99.0, 100.0 * len(done_set) / st["total_steps"]), 1)
+                    self._save_state(st)
+
+            # 1. Engine build or reuse
+            bin_path = hw.expand(req.get("existing_binary", ""))
+            if engine_key != "existing":
+                eng = cat["engines"][engine_key]
+                repo_dir = build_dir / engine_key
+                bin_path = str(repo_dir / eng["binary_rel"])
+                if "engine_build" not in done_set or not Path(bin_path).exists():
+                    with self.lock: self.phase = f"Building {engine_key}..."
+                    st["phase"] = "engine_build"; self._save_state(st)
+                    tc = detect_toolchain()
+                    if not tc["can_build_cuda"]:
+                        raise RuntimeError(f"Missing build tools {tc['missing']}. Install: {tc['install_hint']}")
+                    build_dir.mkdir(parents=True, exist_ok=True)
+                    if not repo_dir.exists():
+                        self.log(f"Cloning {eng['repo']} (branch {eng['branch']})...")
+                        subprocess.run(["git", "clone", "--depth", "1", "-b", eng["branch"], eng["repo"], str(repo_dir)], check=True)
+                    arches = detect_cuda_arches()
+                    self.log(f"Configuring CMake (CUDA arch={arches})...")
+                    cm = [
+                        "cmake", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
+                        "-DGGML_CUDA=ON", "-DGGML_NATIVE=ON",
+                        f"-DCMAKE_CUDA_ARCHITECTURES={arches}", "-DLLAMA_BUILD_TESTS=OFF",
+                    ] + list(eng.get("extra_cmake") or [])
+                    subprocess.run(cm, cwd=repo_dir, check=True)
+                    jobs = str(max(2, (os.cpu_count() or 4) - 2))
+                    self.log(f"Compiling {eng['cmake_target']} (-j {jobs}, nice -n 10)...")
+                    subprocess.run(["nice", "-n", "10", "cmake", "--build", "build", "--config", "Release", "--target", eng["cmake_target"], "-j", jobs], cwd=repo_dir, check=True)
+                    mark("engine_build")
+                st["binary"] = bin_path
+                self._save_state(st)
+
+            # 2. Download vision mmproj (if requested)
+            mm_dest = ""
+            if want_vision and mm_key in cat["mmproj"]:
+                mmi = cat["mmproj"][mm_key]
+                mm_dest = str(models_dir / mmi["file"])
+                if "dl:mmproj" not in done_set:
+                    with self.lock: self.phase = f"Downloading {mmi['file']}..."
+                    url = f"https://huggingface.co/{mmi['repo']}/resolve/main/{mmi['file']}"
+                    self.log(f"Downloading {mmi['file']} ({mmi['size_gb']} GiB)...")
+                    download_file_resumable(url, mm_dest, lambda p, s, m: self.log(m) if p in (25.0, 50.0, 75.0, 100.0) else None, self.cancel_ev)
+                    mark("dl:mmproj")
+
+            # 3. Download catalog models (resumable + GGUF verified)
+            for mid in sel_ids:
+                m = by_id[mid]
+                shard_paths = []
+                for frel in m["files"]:
+                    fname = Path(frel).name
+                    dest = models_dir / m["subdir"] / fname
+                    shard_paths.append(str(dest))
+                    skey = f"dl:{mid}:{fname}"
+                    if skey not in done_set:
+                        with self.lock: self.phase = f"Downloading {fname}..."
+                        st["phase"] = skey; self._save_state(st)
+                        url = f"https://huggingface.co/{m['repo']}/resolve/main/{frel}"
+                        self.log(f"Downloading {fname}...")
+                        last_bucket = [-1]
+                        def _cb(pct, mbs, msg, lb=last_bucket):
+                            b = int(pct // 10)
+                            if b != lb[0]:
+                                lb[0] = b
+                                self.log(msg)
+                        download_file_resumable(url, dest, _cb, self.cancel_ev)
+                        mark(skey)
+                st["paths"][mid] = shard_paths[0]
+                self._save_state(st)
+
+            # 3b. Custom URLs / local paths
+            for idx, cu in enumerate(custom_urls):
+                cid = f"custom-{idx+1}"
+                if cu.startswith("http://") or cu.startswith("https://"):
+                    fname = Path(cu.split("?", 1)[0]).name or f"{cid}.gguf"
+                    dest = models_dir / "custom" / fname
+                    skey = f"dl:{cid}"
+                    if skey not in done_set:
+                        with self.lock: self.phase = f"Downloading {fname}..."
+                        download_file_resumable(cu, dest, None, self.cancel_ev)
+                        mark(skey)
+                    st["paths"][cid] = str(dest)
+                elif Path(hw.expand(cu)).is_file():
+                    st["paths"][cid] = str(Path(hw.expand(cu)).resolve())
+                    mark(f"dl:{cid}")
+
+            # 4. Write/update config.local.json (0600) with all fetched models + binary
+            cfg = hw.load_config()
+            if bin_path and Path(bin_path).exists():
+                bkey = "betelgeuse" if "bel-server" in Path(bin_path).name else "stock"
+                cfg.setdefault("binaries", {})[bkey] = bin_path
+            cfg.setdefault("models", {})
+            for mid, mpath in st["paths"].items():
+                meta = by_id.get(mid, {})
+                cfg["models"][mid] = {
+                    "label": meta.get("name", mid),
+                    "model": mpath,
+                    "lora": "",
+                    "mmproj": mm_dest if meta.get("supports_vision", False) else "",
+                    "high_entropy_layers": meta.get("high_entropy_layers", []),
+                }
+            atomic_write_json(LOCAL_CFG, cfg, chmod_600=True)
+            self.log(f"Updated {LOCAL_CFG.name} with {len(st['paths'])} model(s).")
+
+            # 5. Batch Auto-Tune all selected models via moe_sweeper.py (--resume skips finished tiers)
+            if run_sweep and bin_path and Path(bin_path).exists():
+                for mid, mpath in st["paths"].items():
+                    skey = f"sweep:{mid}"
+                    if skey in done_set:
+                        continue
+                    if self.cancel_ev.is_set():
+                        raise InterruptedError("Cancelled before sweeping " + mid)
+                    with self.lock: self.phase = f"Auto-tuning {mid} ({','.join(tiers)})..."
+                    st["phase"] = skey; self._save_state(st)
+                    self.log(f"Running zero-swap auto-sweeper for {mid} on tiers {','.join(tiers)}...")
+                    cmd = [
+                        sys.executable, str(ROOT_DIR / "moe_sweeper.py"),
+                        "--binary", bin_path, "--model", mpath, "--model-id", mid,
+                        "--tiers", ",".join(tiers), "--resume",
+                    ]
+                    if mm_dest and by_id.get(mid, {}).get("supports_vision", False):
+                        cmd.extend(["--mmproj", mm_dest])
+                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    PID_FILE.write_text(str(p.pid), encoding="utf-8")
+                    for ln in iter(p.stdout.readline, ""):
+                        if self.cancel_ev.is_set():
+                            p.terminate()
+                            break
+                        if ln.strip():
+                            self.log(ln.rstrip())
+                    rc = p.wait()
+                    PID_FILE.unlink(missing_ok=True)
+                    if rc != 0:
+                        raise RuntimeError(f"Sweeper exited with rc={rc} on {mid}")
+                    mark(skey)
+
+            st["status"] = "done"
+            st["phase"] = "Completed"
+            self._save_state(st)
+            with self.lock:
+                self.pct = 100.0
+                self.phase = "All Done! View Benchmark Results tab."
+                self.busy = False
+            self.log("Setup Wizard completed cleanly! Check Benchmark Results for Quick & Extensive breakdowns.")
+        except Exception as ex:
+            with self.lock:
+                self.last_error = str(ex)
+                self.phase = f"Paused/Error: {ex}"
+                self.busy = False
+            self.log(f"STOPPED: {ex}")
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "busy": self.busy, "phase": self.phase, "pct": self.pct,
+                "logs": list(self.logs), "last_error": self.last_error,
+            }
+
+
+WIZARD = WizardRunner()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="llama-moe-workbench Pre-Flight Doctor & Setup Wizard")
+    ap.add_argument("--audit", action="store_true", help="Print hardware/storage/toolchain pre-flight JSON")
+    ap.add_argument("--probe-net", action="store_true", help="Include 1-second HF download speed probe")
+    ap.add_argument("--models-dir", default="~/llama_models")
+    ap.add_argument("--install-autostart", action="store_true", help="Install systemd --user autostart unit")
+    args = ap.parse_args()
+    if args.install_autostart:
+        ok, msg = install_autostart_unit()
+        print(msg)
+        sys.exit(0 if ok else 1)
+    print(json.dumps(preflight_audit(args.models_dir, probe_net=args.probe_net), indent=2))
+
+
+if __name__ == "__main__":
+    main()

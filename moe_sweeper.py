@@ -320,6 +320,8 @@ def main():
     ap.add_argument("--max-swap-mb", type=float, default=512.0)
     ap.add_argument("--min-free-vram", type=int, default=256)
     ap.add_argument("--allow-none", action="store_true", help="Also test --load-mode none in addition to mmap")
+    ap.add_argument("--resume", action="store_true", help="Skip (model_id, ctx) tiers already present in tuned_tiers.json")
+    ap.add_argument("--max-gpu-temp", type=int, default=85, help="Pause 15s to cool down if any GPU reaches this temp (C)")
     args = ap.parse_args()
 
     gpus = hw.detect_gpus()
@@ -347,10 +349,19 @@ def main():
                 w.writerow([c["ctx"], r["stage"], r["eligible"], c["topology"], c["kv"], c["load_mode"], c["ncmoe"], c["cache"], c["pub"], c["kv_host_mib"], c["mtp"], r["pp_tps"], r["dec_tps"], r["warm_s"], r["est_agentic_s"], r["primary_free_mib"], r["proc_swap_mb"], r["mem_avail_mb"], r["quality_note"]])
 
     signal.signal(signal.SIGINT, lambda *_: (kill_proc(), save(), sys.exit(130)))
+    existing_tuned = json.loads(TUNED_PATH.read_text(encoding="utf-8")) if TUNED_PATH.exists() else {}
     for tok in args.tiers.lower().split(","):
         ctx = TIER_MAP.get(tok.strip(), int(tok.strip()) if tok.strip().isdigit() else 0)
         if not ctx:
             continue
+        if args.resume and f"{args.model_id}:{ctx}" in existing_tuned:
+            print(f"\n=== TIER {ctx:,} [SKIPPED --resume: already in tuned_tiers.json] ===", flush=True)
+            continue
+        # Thermal safety pause between tiers
+        hot = [g for g in hw.detect_gpus() if g.get("temp_c", 0) >= args.max_gpu_temp]
+        if hot:
+            print(f"  [THERMAL] GPU temp >= {args.max_gpu_temp}C — cooling down 15s...", flush=True)
+            time.sleep(15.0)
         cands = build_candidates(ctx, gpus, caps, mem["ram_total_mb"], mmap_only=not args.allow_none)
         print(f"\n=== TIER {ctx:,} ({len(cands)} candidates) ===", flush=True)
         screened = []
