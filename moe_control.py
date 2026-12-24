@@ -15,6 +15,7 @@ Features:
 """
 import argparse
 import base64
+import hashlib
 import datetime
 import http.client
 import json
@@ -950,7 +951,7 @@ HOP_BY_HOP = {
 
 
 class TapStore:
-    def __init__(self, max_traces=30, max_images=80):
+    def __init__(self, max_traces=30, max_images=260):
         self.lock = threading.Lock()
         self.traces = deque(maxlen=max_traces)
         self.by_id = {}
@@ -959,6 +960,7 @@ class TapStore:
         self.seq = 0
         self.active_count = 0
         self.paused = False
+        self.app_ctx = {}
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -989,6 +991,7 @@ class TapStore:
             self.by_id.clear()
             self.images.clear()
             self.img_order.clear()
+            self.app_ctx.clear()
 
     def set_paused(self, val):
         with self.lock:
@@ -1003,7 +1006,9 @@ class TapStore:
             tid = self.seq
             self.active_count += 1
         msgs = req_obj.get("messages") or []
+        tools_obj = req_obj.get("tools") or []
         parsed, images_meta = [], []
+        text_chars = len(json.dumps(tools_obj)) if tools_obj else 0
         for m in msgs:
             role = m.get("role", "?")
             c = m.get("content")
@@ -1026,16 +1031,31 @@ class TapStore:
             if m.get("tool_calls"):
                 parts.append("[TOOL_CALLS] " + json.dumps(m["tool_calls"]))
             joined = "\n".join(parts)
+            text_chars += len(joined)
             if len(joined) > 6000:
                 joined = joined[:3000] + "\n... [truncated] ...\n" + joined[-2500:]
             parsed.append({"role": role, "text": joined})
 
+        per_img_tok = int(CFG.get("image_max_tokens", 1024) or 1024)
+        est_img_tok = len(images_meta) * per_img_tok
+        est_txt_tok = max(1, int(round(text_chars / 3.8))) if text_chars > 0 else 0
+        est_tot_tok = est_img_tok + est_txt_tok
+        # Fingerprint app/KV stream by first non-empty system/user prefix
+        prefix_raw = (parsed[0]["text"][:400] if parsed else "") + "|" + str(len(tools_obj))
+        app_id = hashlib.sha1(prefix_raw.encode("utf-8", errors="ignore")).hexdigest()[:6]
+        pl = prefix_raw.lower()
+        app_lbl = ("OpenSky" if "opensky" in pl or "desktop" in pl or "x11" in pl
+                   else ("OpenCode" if "opencode" in pl
+                   else ("Cline" if "cline" in pl
+                   else f"Stream {app_id[:4]}")))
         rec = {
             "id": tid, "path": path, "started_at": datetime.datetime.now().strftime("%H:%M:%S"),
             "t0": time.monotonic(), "ttft_s": None, "elapsed_s": 0.0, "status": "prefill",
             "model": req_obj.get("model", ""), "stream": bool(req_obj.get("stream", False)),
-            "n_tools": len(req_obj.get("tools") or []), "n_messages": len(msgs),
+            "n_tools": len(tools_obj), "n_messages": len(msgs),
             "images": images_meta, "messages_tail": parsed[-6:],
+            "est_img_tokens": est_img_tok, "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
+            "app_id": app_id, "app_label": app_lbl,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
         with self.lock:
@@ -1043,6 +1063,15 @@ class TapStore:
                 self.by_id.pop(self.traces[0]["id"], None)
             self.traces.append(rec)
             self.by_id[tid] = rec
+            self.app_ctx[app_id] = {
+                "app_id": app_id, "label": app_lbl, "model": rec["model"],
+                "n_images": len(images_meta), "est_img_tokens": est_img_tok,
+                "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
+                "updated_at": rec["started_at"],
+            }
+            if len(self.app_ctx) > 8:
+                oldest = next(iter(self.app_ctx))
+                self.app_ctx.pop(oldest, None)
         return tid
 
     def feed_delta(self, tid, obj):
@@ -1128,7 +1157,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1390,6 +1419,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .bchart-sel{margin-top:8px;padding:8px 11px;border-radius:8px;background:#101728;border:1px solid #2b3c60;display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px}
   .bchart-sel.show{display:flex}
 
+
+  /* 3D Cover-Flow / Rolodex Screenshot Carousel */
+  .rolo-shell{margin-top:8px;background:#070a11;border:1px solid #222e46;border-radius:9px;padding:8px 10px}
+  .rolo-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:11.5px}
+  .rolo-stage{position:relative;height:205px;perspective:1100px;overflow:hidden;border-radius:7px;background:radial-gradient(ellipse at center,#121a2d 0%,#060910 75%);border:1px solid #1a2336;user-select:none}
+  .rolo-card{position:absolute;left:50%;top:50%;height:178px;max-width:68%;border-radius:7px;border:1.5px solid #334155;background:#000;box-shadow:0 10px 26px rgba(0,0,0,.72);overflow:hidden;cursor:pointer;transition:transform .28s cubic-bezier(.22,.8,.28,1),opacity .26s ease,border-color .2s;transform-origin:center center}
+  .rolo-card.center{border-color:#22d3ee;box-shadow:0 12px 32px rgba(0,0,0,.85),0 0 18px rgba(34,211,238,.28)}
+  .rolo-card img{display:block;height:100%;width:auto;max-width:100%;object-fit:contain;background:#000}
+  .rolo-badge{position:absolute;bottom:4px;right:5px;background:rgba(6,9,16,.84);color:#e2e8f0;font-family:ui-monospace,monospace;font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid #334155}
+  .rolo-nav{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .rolo-nav input[type=range]{flex:1;min-width:100px;accent-color:#22d3ee;cursor:pointer}
+  .rolo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:7px;max-height:360px;overflow-y:auto;padding:4px}
+  .rolo-grid a{display:block;position:relative;border-radius:6px;overflow:hidden;border:1px solid var(--b);background:#000}
+  .rolo-grid img{display:block;width:100%;height:96px;object-fit:cover}
+  .ctx-meter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:11px;font-family:ui-monospace,monospace}
+  .ctx-bar{display:inline-flex;width:110px;height:8px;border-radius:999px;overflow:hidden;background:#090d16;border:1px solid #2a344c}
+  .ctx-bar .seg-img{background:#22d3ee;height:100%} .ctx-bar .seg-txt{background:#10b981;height:100%}
+  .turn-legend{display:flex;gap:11px;flex-wrap:wrap;align-items:center;font-size:10.5px;color:var(--m);margin:6px 0 2px}
+  .app-ctx-strip{display:flex;gap:7px;flex-wrap:wrap;margin-top:6px}
+  .app-ctx-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:7px;background:#121826;border:1px solid #2b3854;font-family:ui-monospace,monospace;font-size:10.5px;color:#dbe5f5}
+
   /* Interactive Cross-Tab Spotlight Cutout Tour */
   #tour-shield{position:fixed;inset:0;z-index:10010;display:none;background:transparent;cursor:pointer}
   #tour-spot{position:fixed;z-index:10015;display:none;pointer-events:none;border-radius:10px;border:2px solid #5b8cff;box-shadow:0 0 0 9999px rgba(6,8,13,.76),0 0 26px rgba(91,140,255,.6);transition:left .24s ease,top .24s ease,width .24s ease,height .24s ease}
@@ -1462,7 +1512,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
       </div>
     </div>
-    <div class="turn-bar" id="turn-bar" style="margin-top:8px"><span class="hint">No turns captured yet on the Tap Proxy.</span></div>
+    <div class="app-ctx-strip" id="app-ctx-strip"></div>
+    <div class="turn-legend" data-tip="Each pill below is one request sent through the Tap Proxy (:18088). Click any pill to inspect that turn's images, Thinking, Reply, and tool calls."><span><strong style="color:#cbd5e1">Turns:</strong></span><span><span class="tdot think" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Thinking</span><span><span class="tdot live" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Working</span><span><span class="tdot ok" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Done</span><span><span class="tdot err" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Cancelled/Err</span><span>🖼 = Images attached</span><span>· Hover any pill for context breakdown</span></div>
+    <div class="turn-bar" id="turn-bar" style="margin-top:4px"><span class="hint">No turns captured yet on the Tap Proxy.</span></div>
     <div id="single-view"><div class="hint" style="padding:6px 0">Connect Open WebUI, Cline, OpenCode, or OpenSky to the Tap Proxy URL below to watch thoughts &amp; screenshots stream live.</div></div>
     <div class="flex-between" style="margin-top:7px">
       <label style="font-weight:500;font-size:12px;color:var(--m);cursor:pointer" data-tip="Automatically jump to each newest incoming request as it starts. Turn off when inspecting an older turn."><input type="checkbox" id="c-autofollow" checked style="width:auto;margin:0"/> Auto-follow newest turn</label>
@@ -1544,7 +1596,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="plan-box" id="plan-box" style="margin-top:8px">Loading...</div>
     </div>
     <div class="card">
-      <div class="flex-between"><h2 style="margin:0">Auto-Tune Log &amp; Router Logs <span class="qtip" data-tip="Switch between the self-healing tuner's step-by-step decisions and raw llama-server/bel-server logs.">?</span></h2><div><button onclick="setLogMode('apply')">Auto-Tune</button> <button onclick="setLogMode('router')">Router Logs</button></div></div>
+      <div class="flex-between"><h2 style="margin:0">Auto-Tune Log &amp; Router Logs <span class="qtip" data-tip="Switch between the self-healing tuner's step-by-step decisions and raw llama-server/bel-server logs.">?</span></h2><div><button onclick="setLogMode('apply')" data-tip="Show the 8-attempt self-healing tuner log.">Auto-Tune</button> <button onclick="setLogMode('router')" data-tip="Show raw llama-server / bel-server journal logs.">Router Logs</button></div></div>
       <div class="log-box" id="log-box" style="margin-top:8px"></div>
     </div>
   </div>
@@ -1577,7 +1629,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button onclick="pickCat('uncensored')" data-tip="Select recommended uncensored models that fit your hardware.">Uncensored</button>
         <button onclick="pickCat('standard')" data-tip="Select standard (official stock) models that fit your hardware.">Standard (Stock)</button>
         <button onclick="pickCat('both')" data-tip="Select both top uncensored and stock models that fit your hardware & disk.">Both</button>
-        <button onclick="pickCat('none')">Clear Selection</button>
+        <button onclick="pickCat('none')" data-tip="Uncheck all selected models.">Clear Selection</button>
       </div>
       <div class="mcard-grid" id="wiz-models"></div>
 
@@ -1624,9 +1676,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <span class="pill" style="font-size:11px;border-color:#3b588f;color:#9bc0ff" data-tip="Offline by default: this app makes zero background internet requests. It only connects to huggingface.co when you explicitly click Fetch HF Metrics.">🔒 Offline by default · Manual Internet Fetch</span>
           <button onclick="fetchHfMetrics()" id="btn-hf-fetch" data-tip="Uses the internet (huggingface.co ONLY when clicked) to fetch live downloads, likes, license, and published model-card benchmarks (MMLU-Pro, GPQA, SWE-bench, LiveCodeBench, IFEval).">🌐 Fetch HF Metrics</button>
-          <button onclick="loadBenchmarks()">↻ Refresh</button>
-          <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button>⬇ CSV</button></a>
-          <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button>⬇ JSON</button></a>
+          <button onclick="loadBenchmarks()" data-tip="Reload local benchmark results from tuned_tiers.json & cache (offline, instant).">↻ Refresh</button>
+          <a class="adv-only" href="/api/benchmarks/export.csv" download="benchmark_results.csv"><button data-tip="Download all measured benchmark rows as a CSV spreadsheet.">⬇ CSV</button></a>
+          <a class="adv-only" href="/api/benchmarks/export.json" download="benchmark_results.json"><button data-tip="Download full benchmark + intelligence report as JSON.">⬇ JSON</button></a>
         </div>
       </div>
 
@@ -1672,7 +1724,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="adv-only" style="overflow-x:auto">
         <table class="tbl" id="res-table">
           <thead><tr>
-            <th>Model</th><th>Ctx</th><th>Intel</th><th>Prefill (t/s)</th><th>Decode (t/s)</th><th>Deep Dec</th><th>Vision</th><th>Swap (MB)</th><th>G0/G1 Free</th><th>KV</th><th>Offload</th><th>Load</th><th>MTP</th>
+            <th data-tip="Model name / ID.">Model</th><th data-tip="Context window size tested (32K–1M tokens).">Ctx</th><th data-tip="Overall intelligence score (0–100) from catalog / audited evaluations.">Intel</th><th data-tip="Prompt reading speed in tokens per second. Higher = faster file reads & first reply.">Prefill (t/s)</th><th data-tip="Token generation / typing speed in tokens per second. Higher = faster streaming output.">Decode (t/s)</th><th data-tip="Generation speed measured at deep context (117K–132K tokens filled).">Deep Dec</th><th data-tip="Screenshot processing time & assigned GPU device.">Vision</th><th data-tip="Process RAM paged to disk swap. 0 MB is ideal (prevents desktop freezes & slowdowns).">Swap (MB)</th><th data-tip="Free VRAM remaining on GPU 0 / GPU 1 after loading (>= 256 MiB keeps CUDA Graphs on).">G0/G1 Free</th><th data-tip="Key/Value cache precision (e.g. q8_0/q4_0).">KV</th><th data-tip="Number of MoE layers offloaded to CPU RAM (entropy-guided when supported).">Offload</th><th data-tip="Model loading mode (dio = Direct I/O zero page cache; mmap = memory-mapped).">Load</th><th data-tip="Multi-Token Prediction speculative decoding status.">MTP</th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -1888,6 +1940,7 @@ document.addEventListener('mouseover', e => {
   tipEl.style.left = x + 'px'; tipEl.style.top = y + 'px';
 });
 document.addEventListener('mouseout', e => { if(!e.relatedTarget || !e.relatedTarget.closest || !e.relatedTarget.closest('[data-tip]')) tipEl.classList.remove('show'); });
+document.addEventListener('scroll', () => tipEl.classList.remove('show'), true);
 
 function setPaneSize(h){ document.documentElement.style.setProperty('--pane-h',h); try{localStorage.setItem('wb_pane_h',h);}catch(e){} document.querySelectorAll('.sz-btn').forEach(b=>b.classList.toggle('active',b.dataset.sz===h)); document.querySelectorAll('#single-view .trace-pane[data-main="1"]').forEach(el=>el.style.height=''); }
 function toggleExpand(f){ const s=document.getElementById('mon-section'), b=document.getElementById('btn-expand'); const ex=typeof f==='boolean'?f:!s.classList.contains('expanded'); s.classList.toggle('expanded',ex); b.textContent=ex?'🗗 Contract':'⛶ Expand'; document.body.style.overflow=ex?'hidden':''; }
@@ -1943,12 +1996,80 @@ async function svcAction(action){ const r=await api('/api/service',{method:'POST
 async function rollback(){ if(!confirm('Restore last-good snapshot?')) return; const r=await api('/api/rollback',{method:'POST'}); alert(r.ok?r.message:('Failed: '+r.error)); }
 function selectTurn(tid){ selectedTid=tid; const af=document.getElementById('c-autofollow'); if(af && tid!==lastNewestTid) af.checked=false; if(window._lastMon) renderTraces(window._lastMon); }
 
+const _roloState = {}; // tid -> { idx, mode: 'rolodex'|'grid', count }
+function _fmtTok(n){
+  n = Number(n||0);
+  return n >= 1000 ? (n/1000).toFixed(n>=10000?0:1) + 'K' : String(n);
+}
+function roloSetIdx(tid, idx){
+  const st = _roloState[tid]; if(!st || !st.count) return;
+  st.idx = Math.max(0, Math.min(st.count - 1, idx));
+  applyRolodexTransforms(tid);
+}
+function roloStep(tid, delta){
+  const st = _roloState[tid]; if(!st) return;
+  roloSetIdx(tid, st.idx + delta);
+}
+function roloToggleMode(tid){
+  const st = _roloState[tid]; if(!st) return;
+  st.mode = st.mode === 'grid' ? 'rolodex' : 'grid';
+  if(window._lastMon) renderTraces(window._lastMon);
+}
+function applyRolodexTransforms(tid){
+  const st = _roloState[tid]; if(!st) return;
+  const stage = document.querySelector(`[data-rolo-stage="${tid}"]`);
+  if(!stage) return;
+  const cards = stage.querySelectorAll('.rolo-card');
+  const cur = st.idx;
+  cards.forEach((c, i) => {
+    const d = i - cur;
+    const ad = Math.abs(d);
+    if(ad > 5){ c.style.display = 'none'; return; }
+    c.style.display = 'block';
+    c.classList.toggle('center', d === 0);
+    if(d === 0){
+      c.style.transform = 'translate(-50%, -50%) translateX(0px) translateZ(0px) scale(1) rotateY(0deg)';
+      c.style.opacity = '1';
+      c.style.zIndex = '30';
+    } else {
+      const sign = d < 0 ? -1 : 1;
+      const tx = sign * (72 + ad * 82);
+      const tz = -ad * 75;
+      const sc = Math.max(0.52, 1 - ad * 0.12);
+      const ry = -sign * 34;
+      c.style.transform = `translate(-50%, -50%) translateX(${tx}px) translateZ(${tz}px) scale(${sc}) rotateY(${ry}deg)`;
+      c.style.opacity = String(Math.max(0.18, 1 - ad * 0.2));
+      c.style.zIndex = String(25 - ad);
+    }
+  });
+  const ctr = document.querySelector(`[data-rolo-ctr="${tid}"]`);
+  if(ctr) ctr.textContent = `Image ${cur + 1} / ${st.count}`;
+  const rng = document.querySelector(`[data-rolo-rng="${tid}"]`);
+  if(rng && Number(rng.value) !== cur) rng.value = String(cur);
+}
+function renderAppCtxStrip(appCtx){
+  const el = document.getElementById('app-ctx-strip');
+  if(!el) return;
+  const list = appCtx || [];
+  if(!list.length){ el.innerHTML = ''; return; }
+  el.innerHTML = list.map(a => {
+    const tip = `${a.label} (${a.model || 'model'}) · Updated ${a.updated_at}. Images: ${a.n_images} (~${_fmtTok(a.est_img_tokens)} tok) + Text/Tools (~${_fmtTok(a.est_text_tokens)} tok) = Combined ~${_fmtTok(a.est_total_tokens)} tok.`;
+    return `<span class="app-ctx-chip" data-tip="${esc(tip)}">
+      <strong style="color:#fff">${esc(a.label)}</strong>
+      <span style="color:#22d3ee">🖼 ${a.n_images} (~${_fmtTok(a.est_img_tokens)})</span>
+      <span style="color:#10b981">📝 ~${_fmtTok(a.est_text_tokens)}</span>
+      <span style="color:#f5b942">Σ ~${_fmtTok(a.est_total_tokens)} tok</span>
+    </span>`;
+  }).join('');
+}
+
 function renderTraces(data){
   window._lastMon = data;
   tapUrl = data.tap_url || '';
   const pb = document.getElementById('btn-pause');
   if(pb) pb.textContent = data.paused ? '▶ Resume Capture' : '⏸ Pause Capture';
   document.getElementById('tap-url-box').textContent = tapUrl;
+  renderAppCtxStrip(data.app_ctx);
   const bar = document.getElementById('turn-bar'), view = document.getElementById('single-view');
   const traces = data.traces || [];
   if(!traces.length){
@@ -1963,34 +2084,105 @@ function renderTraces(data){
   bar.innerHTML = traces.map(t => {
     const act = t.id===selectedTid ? ' active' : '';
     const dc = t.status==='thinking'?'think':(t.status==='prefill'||t.status==='answering'||t.status==='tool_call')?'live':(t.status==='error'||t.status==='cancelled')?'err':'ok';
-    return `<button class="turn-pill${act}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${(t.images||[]).length?' · '+t.images.length+'🖼':''}</button>`;
+    const nImg = (t.images||[]).length;
+    const tip = `Turn #${t.id} (${t.app_label||'stream'}) · ${t.status.toUpperCase()} · ${t.elapsed_s}s · ${t.n_tools} tools · ${nImg} img (~${_fmtTok(t.est_img_tokens)} tok) + Text (~${_fmtTok(t.est_text_tokens)} tok) = ~${_fmtTok(t.est_total_tokens)} tok combined. Click to inspect.`;
+    return `<button class="turn-pill${act}" data-tip="${esc(tip)}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${nImg?' · '+nImg+'🖼':''}</button>`;
   }).join('');
+
   const t = traces.find(x=>x.id===selectedTid) || newest;
   if(view.dataset.empty){ delete view.dataset.empty; view.innerHTML=''; }
   let el = view.querySelector('.trace-item');
   if(!el){
     el = document.createElement('div'); el.className='trace-item';
-    el.innerHTML = `<div class="flex-between"><div><strong data-r="title"></strong> <span class="badge" data-r="badge"></span> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div><div style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--m)" data-r="stats"></div></div><div style="color:var(--r);font-size:12px;margin-top:4px;display:none" data-r="err"></div><div class="shot-strip" data-r="imgs" style="display:none"></div><div class="trace-grid"><div><div style="font-size:11px;color:#8cb4ff;font-weight:700;margin-bottom:3px">THINKING (live)</div><div class="trace-pane think" data-r="think" data-main="1"></div></div><div><div style="font-size:11px;color:var(--g);font-weight:700;margin-bottom:3px">REPLY &amp; TOOL CALLS</div><div class="trace-pane ans" data-r="ans" data-main="1"></div></div></div><details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:var(--m)" data-r="psum"></summary><div class="trace-pane" style="margin-top:4px;height:140px" data-r="prompt"></div></details>`;
+    el.innerHTML = `
+      <div class="flex-between">
+        <div><strong data-r="title"></strong> <span class="badge" data-r="badge" data-tip="Current turn stage: PREFILL (reading prompt/images) → THINKING → ANSWERING / TOOL_CALL → DONE."></span> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div>
+        <div style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--m)" data-r="stats" data-tip="Turn elapsed time, time-to-first-token (TTFT), tool count, and speed metrics."></div>
+      </div>
+      <div class="ctx-meter" data-r="ctxm"></div>
+      <div style="color:var(--r);font-size:12px;margin-top:4px;display:none" data-r="err"></div>
+      <div data-r="media-wrap"></div>
+      <div class="trace-grid">
+        <div>
+          <div style="font-size:11px;color:#8cb4ff;font-weight:700;margin-bottom:3px" data-tip="Internal reasoning emitted before the final answer (supports both reasoning_content and inline <think> tags).">THINKING (live)</div>
+          <div class="trace-pane think" data-r="think" data-main="1"></div>
+        </div>
+        <div>
+          <div style="font-size:11px;color:var(--g);font-weight:700;margin-bottom:3px" data-tip="Final assistant message and structured tool calls sent back to the client app.">REPLY &amp; TOOL CALLS</div>
+          <div class="trace-pane ans" data-r="ans" data-main="1"></div>
+        </div>
+      </div>
+      <details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:var(--m)" data-r="psum" data-tip="Expand to inspect the last 6 raw messages sent into this turn."></summary><div class="trace-pane" style="margin-top:4px;height:140px" data-r="prompt"></div></details>`;
     view.appendChild(el);
   }
+
   const tcs = (t.tool_calls||[]).map(tc=>`${tc.name||'tool'}(${tc.arguments||''})`).join('\n');
   const ansText = [t.content, tcs?'\n[TOOL CALLS]\n'+tcs:''].filter(Boolean).join('\n') || (t.status==='thinking'?'(thinking...)':'(waiting...)');
   const thinkText = t.reasoning || (t.status==='prefill'?'(encoding prompt / image...)':'(no reasoning emitted)');
   const tm = t.timings||{};
-  const stats = [`${t.elapsed_s}s`, t.ttft_s!=null?`TTFT ${t.ttft_s}s`:'', tm.prompt_per_second?`PP ${tm.prompt_per_second.toFixed(1)} t/s`:'', tm.predicted_per_second?`TG ${tm.predicted_per_second.toFixed(1)} t/s`:'', t.n_tools?`${t.n_tools} tools`:'', (t.images||[]).length?`${t.images.length} img`:''].filter(Boolean).join(' · ');
+  const stats = [`${t.elapsed_s}s`, t.ttft_s!=null?`TTFT ${t.ttft_s}s`:'', tm.prompt_per_second?`PP ${tm.prompt_per_second.toFixed(1)} t/s`:'', tm.predicted_per_second?`TG ${tm.predicted_per_second.toFixed(1)} t/s`:'', t.n_tools?`${t.n_tools} tools`:''].filter(Boolean).join(' · ');
+
   el.querySelector('[data-r="title"]').textContent = `#${t.id}`;
   const bd = el.querySelector('[data-r="badge"]'); bd.className='badge '+t.status; bd.textContent=t.status;
-  el.querySelector('[data-r="meta"]').textContent = `${t.started_at} · ${t.model}`;
+  el.querySelector('[data-r="meta"]').textContent = `${t.started_at} · ${t.model}${t.app_label?' · '+t.app_label:''}`;
   el.querySelector('[data-r="stats"]').textContent = stats;
   const er = el.querySelector('[data-r="err"]'); er.style.display=t.error?'block':'none'; er.textContent=t.error||'';
-  const ik = `${t.id}:`+(t.images||[]).map(i=>i.url).join('|');
-  const ie = el.querySelector('[data-r="imgs"]');
-  if(ie.dataset.ik !== ik){
-    ie.dataset.ik = ik;
-    const ims = (t.images||[]).filter(i=>i.url);
-    ie.style.display = ims.length?'flex':'none';
-    ie.innerHTML = ims.map(i=>`<a href="${esc(i.url)}" target="_blank"><img class="shot-thumb" src="${esc(i.url)}"/></a>`).join('');
+
+  // Separated Image / Text / Combined context bar
+  const ims = (t.images||[]).filter(i=>i.url);
+  const imgTok = Number(t.est_img_tokens || (ims.length * 1024));
+  const txtTok = Number(t.est_text_tokens || 0);
+  const totTok = Math.max(1, imgTok + txtTok);
+  const imgPct = Math.round(100 * imgTok / totTok);
+  const txtPct = 100 - imgPct;
+  el.querySelector('[data-r="ctxm"]').innerHTML = `
+    <span style="color:var(--m)" data-tip="Estimated context window share split between screenshots (~1,024 tok/img) and text/tools (~chars ÷ 3.8).">Context Est:</span>
+    <span class="ctx-bar" data-tip="Cyan = Images (${imgPct}%) · Green = Text & Tools (${txtPct}%)"><span class="seg-img" style="width:${imgPct}%"></span><span class="seg-txt" style="width:${txtPct}%"></span></span>
+    <span style="color:#22d3ee" data-tip="Estimated image token footprint (${ims.length} screenshots attached).">🖼 ${ims.length} img (~${_fmtTok(imgTok)} tok · ${imgPct}%)</span>
+    <span style="color:#10b981" data-tip="Estimated text + tool schema token footprint.">📝 Text (~${_fmtTok(txtTok)} tok · ${txtPct}%)</span>
+    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>`;
+
+  // Compact 3D Rolodex / Cover-Flow Carousel OR Exploded Grid View
+  const mw = el.querySelector('[data-r="media-wrap"]');
+  const st = _roloState[t.id] || (_roloState[t.id] = { idx: Math.max(0, ims.length - 1), mode: 'rolodex', count: ims.length });
+  if(st.count !== ims.length && st.idx === st.count - 1) st.idx = Math.max(0, ims.length - 1);
+  st.count = ims.length;
+  const mediaKey = `${t.id}:${st.mode}:${ims.length}:${ims.length?ims[ims.length-1].url:''}`;
+  if(mw.dataset.mk !== mediaKey){
+    mw.dataset.mk = mediaKey;
+    if(!ims.length){
+      mw.innerHTML = '';
+    } else if(st.mode === 'grid'){
+      mw.innerHTML = `<div class="rolo-shell">
+        <div class="rolo-head">
+          <span><strong style="color:#22d3ee">All ${ims.length} Screenshots</strong> <span class="hint">(click any image to open full size)</span></span>
+          <button onclick="roloToggleMode(${t.id})" data-tip="Collapse all screenshots back into the compact 3D Rolodex carousel.">⇄ Back to Rolodex</button>
+        </div>
+        <div class="rolo-grid">${ims.map((im,i)=>`<a href="${esc(im.url)}" target="_blank" data-tip="Image #${i+1} of ${ims.length} (${esc(im.mime)} · ${Math.round((im.bytes||0)/1024)} KB). Click to open full size."><img src="${esc(im.url)}" loading="lazy"/><span class="rolo-badge">#${i+1}</span></a>`).join('')}</div>
+      </div>`;
+    } else {
+      mw.innerHTML = `<div class="rolo-shell">
+        <div class="rolo-head">
+          <span><strong style="color:#22d3ee" data-rolo-ctr="${t.id}">Image ${st.idx+1} / ${ims.length}</strong> <span class="hint">· Scroll wheel, drag slider, or click side cards to flip</span></span>
+          <button onclick="roloToggleMode(${t.id})" data-tip="Expand all ${ims.length} images into a scrollable grid view.">⊞ View All (${ims.length})</button>
+        </div>
+        <div class="rolo-stage" data-rolo-stage="${t.id}" onwheel="event.preventDefault();roloStep(${t.id}, event.deltaY>0?1:-1)">
+          ${ims.map((im,i)=>`<div class="rolo-card" onclick="if(${i}===_roloState[${t.id}].idx){window.open('${esc(im.url)}','_blank')}else{roloSetIdx(${t.id},${i})}" data-tip="Image #${i+1}/${ims.length} (${esc(im.mime)} · ${Math.round((im.bytes||0)/1024)} KB). Click side card to center; click center card to open full size."><img src="${esc(im.url)}" loading="lazy"/><span class="rolo-badge">#${i+1}</span></div>`).join('')}
+        </div>
+        <div class="rolo-nav">
+          <button onclick="roloSetIdx(${t.id},0)" data-tip="Jump to the first screenshot.">⏮</button>
+          <button onclick="roloStep(${t.id},-1)" data-tip="Previous screenshot.">‹ Prev</button>
+          <input type="range" min="0" max="${Math.max(0, ims.length-1)}" value="${st.idx}" data-rolo-rng="${t.id}" oninput="roloSetIdx(${t.id}, Number(this.value))" data-tip="Scrub quickly across all ${ims.length} screenshots."/>
+          <button onclick="roloStep(${t.id},1)" data-tip="Next screenshot.">Next ›</button>
+          <button onclick="roloSetIdx(${t.id},${ims.length-1})" data-tip="Jump to the newest screenshot.">⏭ Latest</button>
+        </div>
+      </div>`;
+      applyRolodexTransforms(t.id);
+    }
+  } else if(ims.length && st.mode === 'rolodex'){
+    applyRolodexTransforms(t.id);
   }
+
   updatePaneText(el.querySelector('[data-r="think"]'), thinkText);
   updatePaneText(el.querySelector('[data-r="ans"]'), ansText);
   el.querySelector('[data-r="psum"]').textContent = `Incoming prompt tail (${t.n_messages} msgs)`;
