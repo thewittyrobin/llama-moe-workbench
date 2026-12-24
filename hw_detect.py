@@ -54,8 +54,8 @@ def load_config():
     return cfg
 
 
-def detect_gpus():
-    """Return list of NVIDIA GPUs with VRAM, utilization, temperature, and PCIe link speed/width."""
+def detect_gpus_with_status():
+    """Return (gpus_list, error_message) so UI can explain NVML/driver mismatches cleanly."""
     fields = (
         "index,name,utilization.gpu,memory.used,memory.total,memory.free,"
         "temperature.gpu,pcie.link.gen.current,pcie.link.width.current,"
@@ -67,9 +67,12 @@ def detect_gpus():
             capture_output=True, text=True, timeout=8,
         )
         if r.returncode != 0:
-            return []
-    except Exception:
-        return []
+            msg = (r.stderr or r.stdout or f"nvidia-smi exited {r.returncode}").strip().splitlines()[0]
+            return [], msg
+    except FileNotFoundError:
+        return [], "nvidia-smi not found (no NVIDIA driver detected)"
+    except Exception as ex:
+        return [], str(ex)
 
     def _i(v):
         try:
@@ -97,8 +100,11 @@ def detect_gpus():
                 "pcie_width_max": _i(p[10]),
                 "pcie_score": gen_max * w_cur,
             })
-    return gpus
+    return gpus, ""
 
+
+def detect_gpus():
+    return detect_gpus_with_status()[0]
 
 def rank_gpus(gpus):
     """Order GPUs so largest VRAM + fastest PCIe link comes first (ideal CUDA0)."""

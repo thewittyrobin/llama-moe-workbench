@@ -1102,38 +1102,53 @@ class TapProxyHandler(BaseHTTPRequestHandler):
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>llama-moe-workbench — Auto-Adaptive Control System</title>
+<title>llama-moe-workbench — Auto-Adaptive Control Panel</title>
 <style>
-  :root{--bg:#0f1117;--card:#171a23;--c2:#1e2230;--b:#2a3042;--t:#e6e9f2;--m:#939db8;--a:#5b8cff;--g:#38c172;--am:#f5b942;--r:#ef5350;--pane-h:320px}
-  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--t);font-size:14px}
-  header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:13px 20px;background:var(--card);border-bottom:1px solid var(--b)}
-  h1{margin:0;font-size:17px}
+  :root{--bg:#0e1117;--card:#161b24;--c2:#1d2331;--b:#2a3245;--t:#e6eaf3;--m:#95a0ba;--a:#5b8cff;--g:#38c172;--am:#f5b942;--r:#ef5350;--pane-h:300px}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--t);font-size:14px;line-height:1.4}
+  body.mode-easy .adv-only{display:none!important}
+  body.mode-adv .easy-only{display:none!important}
+  header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 20px;background:var(--card);border-bottom:1px solid var(--b)}
+  h1{margin:0;font-size:17px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;background:var(--c2);border:1px solid var(--b)}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--m)} .dot.green{background:var(--g)} .dot.amber{background:var(--am)} .dot.red{background:var(--r)}
-  .gpu-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;padding:14px 20px 0}
-  .mon-wrap{padding:14px 20px 0}
-  .mon-wrap.expanded{position:fixed;inset:0;z-index:9999;padding:12px;background:rgba(9,11,16,.97);overflow-y:auto}
-  .mon-wrap.expanded>.card{min-height:calc(100vh - 24px);display:flex;flex-direction:column}
-  .main{display:grid;grid-template-columns:445px 1fr;gap:14px;padding:14px 20px 24px} @media(max-width:1020px){.main{grid-template-columns:1fr}}
-  .card{background:var(--card);border:1px solid var(--b);border-radius:10px;padding:14px}
-  .card h2{margin:0 0 10px;font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--m)}
-  .bar-bg{width:100%;height:9px;background:#0c0e14;border-radius:6px;overflow:hidden;margin:4px 0 7px}
+  .mode-switch{display:inline-flex;background:#0b0e14;border:1px solid var(--b);border-radius:999px;padding:2px}
+  .mode-switch button{border:0;background:transparent;color:var(--m);padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer}
+  .mode-switch button.active{background:var(--a);color:#fff}
+  .banner{margin:12px 20px 0;padding:11px 14px;border-radius:9px;background:#16223d;border:1px solid #35549c;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
+  .warn-banner{margin:10px 20px 0;padding:9px 14px;border-radius:8px;background:#332610;border:1px solid #7d5d1e;color:#ffd982;font-size:12.5px}
+  .gpu-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:12px;padding:12px 20px 0}
+  .wrap{padding:12px 20px 0}
+  .main{display:grid;grid-template-columns:460px 1fr;gap:14px;padding:12px 20px 26px}
+  body.mode-easy .main{grid-template-columns:1fr;max-width:980px;margin:0 auto}
+  @media(max-width:980px){.main{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--b);border-radius:11px;padding:15px}
+  .card h2{margin:0 0 10px;font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--m);display:flex;align-items:center;gap:6px}
+  .bar-bg{width:100%;height:8px;background:#0c0f16;border-radius:6px;overflow:hidden;margin:5px 0 6px}
   .bar-fill{height:100%;background:var(--g);transition:width .3s} .bar-fill.amber{background:var(--am)} .bar-fill.red{background:var(--r)}
-  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px} .field{margin-bottom:10px}
-  label{display:block;font-weight:600;font-size:12px;margin-bottom:4px;color:#cfd6ea}
-  .hint{font-size:11px;color:var(--m);margin-top:3px;line-height:1.35}
-  select,input[type=text]{width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--b);background:#0d1018;color:var(--t);font-size:13px}
-  .ctx-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
-  .ctx-btn{padding:8px 6px;border-radius:7px;border:1px solid var(--b);background:var(--c2);color:var(--t);font-weight:700;cursor:pointer}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px} .field{margin-bottom:11px}
+  .preset-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:9px;margin-bottom:12px}
+  .preset{text-align:left;padding:11px;border-radius:9px;border:1px solid var(--b);background:var(--c2);color:var(--t);cursor:pointer;transition:border-color .15s,background .15s}
+  .preset:hover{border-color:var(--a)} .preset.active{border-color:var(--a);background:#1a2847}
+  .preset strong{display:block;font-size:13px;margin-bottom:3px} .preset span{font-size:11.5px;color:var(--m);line-height:1.35;display:block}
+  label{display:inline-flex;align-items:center;gap:5px;font-weight:600;font-size:12px;margin-bottom:4px;color:#cfd6ea}
+  .hint{font-size:11.5px;color:var(--m);margin-top:3px;line-height:1.4}
+  select,input[type=text]{width:100%;padding:8px 10px;border-radius:7px;border:1px solid var(--b);background:#0c1018;color:var(--t);font-size:13px}
+  .ctx-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px} @media(max-width:560px){.ctx-grid{grid-template-columns:repeat(3,1fr)}}
+  .ctx-btn{padding:9px 4px;border-radius:7px;border:1px solid var(--b);background:var(--c2);color:var(--t);font-weight:700;cursor:pointer;font-size:12.5px}
   .ctx-btn.active,.sz-btn.active,button.primary{background:var(--a);border-color:var(--a);color:#fff}
-  .toggle-row{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:7px;background:var(--c2);border:1px solid var(--b);margin-bottom:7px}
+  .toggle-row{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:7px;background:var(--c2);border:1px solid var(--b);margin-bottom:7px}
   .toggle-row label{margin:0;font-size:13px;cursor:pointer}
-  button{cursor:pointer;border:1px solid var(--b);background:var(--c2);color:var(--t);padding:7px 11px;border-radius:7px;font-size:12px;font-weight:600}
+  button{cursor:pointer;border:1px solid var(--b);background:var(--c2);color:var(--t);padding:7px 12px;border-radius:7px;font-size:12.5px;font-weight:600}
   button:hover{border-color:var(--a)} button.green{background:#1e6b43;border-color:var(--g);color:#fff} button.danger{background:#6b2222;border-color:var(--r);color:#fff}
   button:disabled{opacity:.45;cursor:not-allowed}
-  .flex-between{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .flex-between{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
   .plan-box,.log-box{background:#090b10;border:1px solid var(--b);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;white-space:pre-wrap;line-height:1.45}
-  .plan-box{color:#b9d1ff} .log-box{color:#c7d2ea;height:260px;overflow-y:auto}
+  .plan-box{color:#b9d1ff} .log-box{color:#c7d2ea;height:250px;overflow-y:auto}
+  .endpoint-box{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:11px;padding:10px 12px;border-radius:8px;background:#0c111b;border:1px dashed #3a5285;font-size:12.5px}
+  .mon-wrap.expanded{position:fixed;inset:0;z-index:9990;padding:12px;background:rgba(8,10,15,.97);overflow-y:auto}
+  .mon-wrap.expanded>.card{min-height:calc(100vh - 24px);display:flex;flex-direction:column}
   .turn-bar{display:flex;gap:6px;overflow-x:auto;padding:4px 0 8px;margin-bottom:6px;border-bottom:1px solid var(--b)}
   .turn-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-family:ui-monospace,monospace;background:var(--c2);border:1px solid var(--b);color:var(--m);cursor:pointer;white-space:nowrap}
   .turn-pill.active{background:#1e2b4a;border-color:var(--a);color:#fff}
@@ -1142,117 +1157,262 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .badge.prefill{background:#3b3114;color:var(--am)} .badge.thinking{background:#1e2854;color:#8cb4ff} .badge.answering,.badge.tool_call{background:#153c2c;color:var(--g)} .badge.done{background:var(--c2);color:var(--m)} .badge.cancelled,.badge.error{background:#461919;color:#ff8a8a}
   .trace-item{background:#0c0f17;border:1px solid var(--b);border-radius:8px;padding:10px}
   .trace-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px} @media(max-width:900px){.trace-grid{grid-template-columns:1fr}}
-  .trace-pane{background:#080a0f;border:1px solid #202636;border-radius:6px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;height:var(--pane-h);min-height:120px;max-height:85vh;resize:vertical;overflow-y:auto;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+  .trace-pane{background:#080a0f;border:1px solid #202636;border-radius:6px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;height:var(--pane-h);min-height:110px;max-height:85vh;resize:vertical;overflow-y:auto;white-space:pre-wrap;word-break:break-word;line-height:1.5}
   .trace-pane.think{color:#9fc0ff;border-color:#2c4070} .trace-pane.ans{color:#b8f2cf;border-color:#214e3a}
   .shot-strip{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px} .shot-thumb{max-height:140px;border-radius:6px;border:1px solid var(--b);background:#000}
-  .slot-pill{display:inline-flex;align-items:center;gap:8px;padding:5px 11px;border-radius:7px;background:var(--c2);border:1px solid var(--b);font-family:ui-monospace,monospace;font-size:12px}
+  .slot-pill{display:inline-flex;align-items:center;gap:8px;padding:4px 10px;border-radius:7px;background:var(--c2);border:1px solid var(--b);font-family:ui-monospace,monospace;font-size:12px}
+
+  /* Custom informational tooltips (hover or click/focus) */
+  [data-tip]{position:relative}
+  .qtip{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:#263047;color:#9eb6e8;font-size:10px;font-weight:800;cursor:help;border:1px solid #3c4d73;flex-shrink:0}
+  #tip-float{position:fixed;z-index:10050;max-width:300px;padding:9px 11px;border-radius:8px;background:#0a0d14;border:1px solid #4864a3;color:#e6ecfb;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.6);pointer-events:none;opacity:0;transition:opacity .12s}
+  #tip-float.show{opacity:1}
+
+  /* Tutorial modal */
+  .modal-bg{position:fixed;inset:0;z-index:10020;background:rgba(6,8,12,.82);display:none;align-items:center;justify-content:center;padding:16px}
+  .modal-bg.open{display:flex}
+  .modal{max-width:560px;width:100%;background:var(--card);border:1px solid #3d568f;border-radius:12px;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.65)}
+  .modal h3{margin:0 0 8px;font-size:18px}
+  .step-dots{display:flex;gap:6px;margin:12px 0}
+  .step-dots span{height:5px;flex:1;border-radius:4px;background:#262e42} .step-dots span.on{background:var(--a)}
 </style></head>
-<body>
+<body class="mode-easy">
 <header>
-  <h1>llama-moe-workbench <span style="font-weight:400;color:var(--m);font-size:13px">— Auto-Adaptive Control System &amp; Live Monitor</span></h1>
+  <h1>llama-moe-workbench <span style="font-weight:400;color:var(--m);font-size:12.5px">— Universal MoE Control</span></h1>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-    <span class="pill"><span class="dot" id="dot-svc"></span><span id="txt-svc">Router: ...</span></span>
-    <span class="pill"><span class="dot" id="dot-model"></span><span id="txt-model">Loaded: ...</span></span>
-    <span class="pill" id="pill-env">Mode: ...</span>
-    <span class="pill" id="pill-ram">RAM/Swap: ...</span>
+    <div class="mode-switch" data-tip="Easy Mode hides technical flags and configures 90% automatically from your GPUs & RAM. Advanced Mode shows every tuning knob, plan preview, and raw log.">
+      <button id="m-easy" class="active" onclick="setMode('easy')">Easy</button>
+      <button id="m-adv" onclick="setMode('adv')">Advanced</button>
+    </div>
+    <button onclick="openTour(0)" data-tip="Open the 5-step beginner walkthrough showing how to pick a model, auto-tune it, and connect your AI apps.">? Guide</button>
+    <span class="pill" data-tip="Whether your llama-server / bel-server router backend is currently running."><span class="dot" id="dot-svc"></span><span id="txt-svc">Router: ...</span></span>
+    <span class="pill" data-tip="Which GGUF model is currently loaded into GPU VRAM right now."><span class="dot" id="dot-model"></span><span id="txt-model">Idle</span></span>
+    <span class="pill adv-only" id="pill-env" data-tip="Process manager mode (systemd or direct subprocess) and active CUDA_VISIBLE_DEVICES GPU order.">Mode: ...</span>
+    <span class="pill" id="pill-ram" data-tip="Available system RAM and current swap usage. Keeping swap low avoids slowdowns and desktop freezes.">RAM: ...</span>
   </div>
 </header>
 
+<div class="banner" id="welcome-banner">
+  <div><strong>New here?</strong> You're in <strong>Easy Mode</strong> — pick a model &amp; preset below, click <strong>Auto-Configure &amp; Start</strong>, and this tool automatically tunes GPU splits, memory, and retries OOMs for you.</div>
+  <div style="display:flex;gap:6px">
+    <button onclick="openTour(0)">Take 1-Min Tour</button>
+    <button onclick="dismissWelcome()">Got it</button>
+  </div>
+</div>
+
+<div class="warn-banner" id="hw-warn" style="display:none"></div>
+
 <section class="gpu-grid" id="gpu-grid">
-  <div class="card"><h2>Router Controls</h2>
+  <div class="card" id="ctrl-card" data-tip="Quick actions to start, restart, stop, or undo your last configuration change.">
+    <h2>Router Controls <span class="qtip" data-tip="Start, restart, or stop the local AI server. Rollback restores your last known working settings.">?</span></h2>
     <div style="display:flex;flex-wrap:wrap;gap:7px">
-      <button class="green" onclick="svcAction('start')">▶ Start</button>
-      <button onclick="svcAction('restart')">↻ Restart</button>
-      <button class="danger" onclick="svcAction('stop')">■ Stop</button>
-      <button onclick="rollback()">↩ Rollback Last Good</button>
+      <button class="green" onclick="svcAction('start')" data-tip="Start the local AI router server using your active config.">▶ Start</button>
+      <button onclick="svcAction('restart')" data-tip="Restart the router server cleanly (briefly interrupts any active chat).">↻ Restart</button>
+      <button class="danger" onclick="svcAction('stop')" data-tip="Stop the router server and immediately free all GPU VRAM and RAM.">■ Stop</button>
+      <button class="adv-only" onclick="rollback()" data-tip="Restore the last verified working configuration snapshot and restart the router.">↩ Rollback</button>
     </div>
-    <div class="hint" id="active-bin" style="margin-top:8px">Binary: ...</div>
+    <div class="hint adv-only" id="active-bin" style="margin-top:8px">Binary: ...</div>
   </div>
 </section>
 
-<section class="mon-wrap" id="mon-section">
+<section class="wrap mon-wrap" id="mon-section">
   <div class="card">
-    <div class="flex-between" style="flex-wrap:wrap;gap:8px">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-        <h2 style="margin:0">Live Request, Thinking &amp; Screenshot Monitor</h2>
-        <span class="slot-pill" id="slot-pill">Slots: checking...</span>
-        <span class="pill" style="font-family:ui-monospace,monospace">Tap Proxy: <strong id="tap-url" style="color:var(--a)">...</strong></span>
+    <div class="flex-between">
+      <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap">
+        <h2 style="margin:0">Live Thinking &amp; Screenshot Monitor <span class="qtip" data-tip="Shows incoming prompts, screenshots, live thinking tokens, replies, and tool calls in one clean window. Works even for clients that send stream:false.">?</span></h2>
+        <span class="slot-pill" id="slot-pill" data-tip="Live state of each KV cache slot (S0, S1, ...). Shows IDLE vs PROC (generating tokens) and how many tokens each app currently holds cached.">Slots: ...</span>
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
-        <button class="sz-btn" data-sz="200px" onclick="setPaneSize('200px')">S</button>
-        <button class="sz-btn active" data-sz="360px" onclick="setPaneSize('360px')">M</button>
-        <button class="sz-btn" data-sz="600px" onclick="setPaneSize('600px')">L</button>
-        <button id="btn-expand" onclick="toggleExpand()">⛶ Expand</button>
-        <button onclick="copyTap()">Copy Tap URL</button>
-        <button onclick="clearTraces()">Clear</button>
+        <button class="sz-btn" data-sz="200px" onclick="setPaneSize('200px')" data-tip="Compact pane height (200px).">S</button>
+        <button class="sz-btn active" data-sz="300px" onclick="setPaneSize('300px')" data-tip="Medium pane height (300px).">M</button>
+        <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
+        <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
+        <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
       </div>
     </div>
-    <div class="hint" style="margin:6px 0 8px">
-      Point Open WebUI / Cline / OpenCode / OpenSky at the Tap Proxy URL (plain <code>http://</code>) to watch live screenshots, streaming <code>reasoning_content</code> / <code>&lt;think&gt;</code>, replies, and tool calls — even for <code>stream:false</code> clients.
-      <label style="display:inline;margin-left:8px;font-weight:600;cursor:pointer"><input type="checkbox" id="c-autofollow" checked style="width:auto;vertical-align:middle"/> Auto-follow newest</label>
+    <div class="turn-bar" id="turn-bar" style="margin-top:8px"><span class="hint">No turns captured yet on the Tap Proxy.</span></div>
+    <div id="single-view"><div class="hint" style="padding:6px 0">Connect Open WebUI, Cline, OpenCode, or OpenSky to the Tap Proxy URL below to watch thoughts &amp; screenshots stream live.</div></div>
+    <div class="flex-between" style="margin-top:7px">
+      <label style="font-weight:500;font-size:12px;color:var(--m);cursor:pointer" data-tip="Automatically jump to each newest incoming request as it starts. Turn off when inspecting an older turn."><input type="checkbox" id="c-autofollow" checked style="width:auto;margin:0"/> Auto-follow newest turn</label>
+      <span class="hint" data-tip="Tip: drag the bottom-right corner of the Thinking or Reply box to resize it vertically.">Drag pane corner to resize</span>
     </div>
-    <div class="turn-bar" id="turn-bar"><span class="hint">No turns yet...</span></div>
-    <div id="single-view"><div class="hint" style="padding:8px 0">Waiting for requests on Tap Proxy...</div></div>
-    <details style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:var(--m);font-weight:600">Live Router Timing &amp; Slot Events</summary><div class="trace-pane" id="events-box" style="margin-top:6px;height:140px;color:#d6dce8"></div></details>
+    <details class="adv-only" style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;color:var(--m);font-weight:600" data-tip="Filtered live timing, slot routing, prefill speed, and error events from the backend server.">Live Router Timing &amp; Slot Events</summary><div class="trace-pane" id="events-box" style="margin-top:6px;height:130px;color:#d6dce8"></div></details>
   </div>
 </section>
 
 <div class="main">
   <div class="card">
-    <h2>1. Model &amp; Context Window</h2>
-    <div class="field"><select id="c-model"></select></div>
+    <h2>1. Choose Model &amp; Context <span class="qtip" data-tip="Select a configured model from config.local.json or choose 'Custom GGUF Path' to paste any model file path on disk.">?</span></h2>
+    <div class="field"><select id="c-model" data-tip="The GGUF model to load. Split models should point to the 00001-of-0000X.gguf shard."></select></div>
     <div id="custom-wrap" style="display:none">
-      <div class="field"><label>Model ID</label><input type="text" id="c-custom-id" value="custom-moe"/></div>
-      <div class="field"><label>GGUF Path</label><input type="text" id="c-custom-model" placeholder="/path/to/model.gguf"/></div>
-      <div class="field"><label>LoRA Path (optional)</label><input type="text" id="c-custom-lora" placeholder="optional"/></div>
-      <div class="field"><label>mmproj GGUF (optional)</label><input type="text" id="c-custom-mmproj" placeholder="optional"/></div>
-    </div>
-    <div class="ctx-grid" style="margin-bottom:10px">
-      <button class="ctx-btn" data-ctx="32768">32K</button><button class="ctx-btn" data-ctx="65536">64K</button>
-      <button class="ctx-btn active" data-ctx="131072">128K</button><button class="ctx-btn" data-ctx="262144">256K</button>
-      <button class="ctx-btn" data-ctx="524288">512K</button><button class="ctx-btn" data-ctx="1048576">1M</button>
+      <div class="field"><label>Model ID <span class="qtip" data-tip="Friendly name shown in Open WebUI / Cline / OpenCode.">?</span></label><input type="text" id="c-custom-id" value="custom-moe"/></div>
+      <div class="field"><label>GGUF Path <span class="qtip" data-tip="Full path to the .gguf file (first shard if split).">?</span></label><input type="text" id="c-custom-model" placeholder="/path/to/model-00001-of-00002.gguf"/></div>
+      <div class="field"><label>LoRA Path (optional) <span class="qtip" data-tip="Optional LoRA adapter .gguf applied at runtime. Leave blank for base/merged models.">?</span></label><input type="text" id="c-custom-lora" placeholder="optional"/></div>
+      <div class="field"><label>Vision mmproj GGUF (optional) <span class="qtip" data-tip="Optional multimodal projector .gguf (e.g. mmproj-BF16.gguf or Q8_0) to let the model read screenshots and images.">?</span></label><input type="text" id="c-custom-mmproj" placeholder="optional"/></div>
     </div>
 
-    <h2>2. Multi-Slot KV &amp; Hardware Options</h2>
-    <div class="row">
-      <div><label>Engine</label><select id="c-engine"><option value="betelgeuse">Auto — Betelgeuse (bel-server)</option><option value="stock">Fallback — Stock llama-server</option></select></div>
-      <div><label>Vision Offload</label><select id="c-vision"><option value="auto">Auto GPU (most free VRAM)</option><option value="CUDA1">Force CUDA1 (secondary)</option><option value="CUDA0">Force CUDA0 (primary)</option><option value="cpu">Force CPU (0 VRAM)</option><option value="off">Off</option></select></div>
+    <div class="field">
+      <label>Memory Window (Context Size) <span class="qtip" data-tip="How much conversation, code, and files the model can remember at once. Bigger windows use more VRAM and RAM. 128K–256K is the sweet spot for most coding setups.">?</span></label>
+      <div class="ctx-grid">
+        <button class="ctx-btn" data-ctx="32768" data-tip="32K tokens (~24,000 words). Lowest VRAM and fastest speed for short chats.">32K</button>
+        <button class="ctx-btn" data-ctx="65536" data-tip="64K tokens (~48,000 words). Fast with comfortable room for medium chats.">64K</button>
+        <button class="ctx-btn active" data-ctx="131072" data-tip="128K tokens (~96,000 words). Great default balance for coding & long chats.">128K</button>
+        <button class="ctx-btn" data-ctx="262144" data-tip="256K tokens (~190,000 words). Ideal for large codebases & long agent sessions.">256K</button>
+        <button class="ctx-btn" data-ctx="524288" data-tip="512K tokens. Very deep context; automatically uses host-RAM KV on Betelgeuse if available.">512K</button>
+        <button class="ctx-btn" data-ctx="1048576" data-tip="1M tokens. Maximum context length; uses host-RAM KV and disables speculative MTP.">1M</button>
+      </div>
     </div>
-    <div class="row">
-      <div><label>KV Cache Slots (<code>--parallel</code>)</label><select id="c-parallel"><option value="1" selected>1 Slot (max cold pp)</option><option value="2">2 Slots (dual-app hot KV)</option><option value="3">3 Slots</option><option value="4">4 Slots</option><option value="5">5 Slots</option><option value="8">8 Slots</option></select></div>
-      <div><label>Per-Slot Cap</label><select id="c-kv-cap"><option value="0" selected>Dynamic (recommended)</option><option value="32768">32K max/slot</option><option value="65536">64K max/slot</option><option value="131072">128K max/slot</option></select></div>
+
+    <div class="easy-only">
+      <h2 style="margin-top:12px">2. Pick a One-Click Mode <span class="qtip" data-tip="Presets automatically pick the best KV cache slot count, memory sharing, vision placement, and speedup flags for how you use the AI.">?</span></h2>
+      <div class="preset-grid">
+        <button class="preset active" id="pre-single" onclick="applyPreset('single')" data-tip="Best when using one app at a time (e.g. Open WebUI OR Cline). Enables maximum cold prompt-reading speed.">
+          <strong>⚡ Fast Single-App</strong><span>Max speed for one chat or coding agent at a time.</span>
+        </button>
+        <button class="preset" id="pre-multi" onclick="applyPreset('multi')" data-tip="Keeps 2 independent KV caches hot in one shared VRAM pool (--parallel 2 --kv-unified --no-cache-idle-slots) so switching between e.g. OpenCode and a desktop vision agent is instant.">
+          <strong>🧩 Two Apps Hot (Shared KV)</strong><span>Instant switching between coding agent + vision/chat app.</span>
+        </button>
+        <button class="preset" id="pre-deep" onclick="applyPreset('deep')" data-tip="Sets 512K context with conservative VRAM usage and GPU vision on the idle secondary GPU (if present).">
+          <strong>📚 Deep Research (512K)</strong><span>Huge document memory window with automatic RAM-KV spillover.</span>
+        </button>
+      </div>
     </div>
-    <div class="toggle-row"><label for="c-kvu">Unified Shared KV Pool (<code>--kv-unified --no-cache-idle-slots</code>)</label><input type="checkbox" id="c-kvu" checked/></div>
-    <div class="toggle-row"><label for="c-lm">Layer-Major Prefill (<code>BEL_LAYER_MAJOR=1</code> on Betelgeuse)</label><input type="checkbox" id="c-lm" checked/></div>
-    <div class="toggle-row"><label for="c-cache">GPU MoE Expert Cache (<code>--moe-cache-mib</code>)</label><input type="checkbox" id="c-cache" checked/></div>
-    <div class="toggle-row"><label for="c-mtp">Speculative MTP (probabilistic, 32K–256K)</label><input type="checkbox" id="c-mtp" checked/></div>
-    <div class="toggle-row"><label for="c-verify">Auto-detect live VRAM &amp; self-heal OOM until model loads</label><input type="checkbox" id="c-verify" checked/></div>
-    <div class="toggle-row"><label for="c-force">Force interrupt if a slot is busy</label><input type="checkbox" id="c-force"/></div>
-    <button class="primary" id="btn-apply" style="width:100%;padding:11px;margin-top:8px" onclick="applyConfig()">⚡ Auto-Detect, Tune &amp; Activate Router</button>
+
+    <div class="adv-only">
+      <h2 style="margin-top:12px">2. Engine, Vision &amp; Multi-Slot KV <span class="qtip" data-tip="Fine-grained backend controls. Leave defaults if unsure — the self-healing loader automatically adjusts tight VRAM values.">?</span></h2>
+      <div class="row">
+        <div><label>Engine <span class="qtip" data-tip="Betelgeuse (bel-server) unlocks MoE VRAM caching, host-RAM KV, Direct I/O pinning, and Layer-Major prefill. Stock llama-server works for standard models.">?</span></label><select id="c-engine"><option value="betelgeuse">Auto — Betelgeuse (bel-server)</option><option value="stock">Fallback — Stock llama-server</option></select></div>
+        <div><label>Vision Offload <span class="qtip" data-tip="Auto GPU picks whichever GPU has the most free VRAM (~4–6s per screenshot vs ~21s on CPU) and safely falls back to CPU if memory is tight.">?</span></label><select id="c-vision"><option value="auto">Auto GPU (most free VRAM)</option><option value="CUDA1">Force CUDA1 (secondary)</option><option value="CUDA0">Force CUDA0 (primary)</option><option value="cpu">Force CPU (0 VRAM)</option><option value="off">Off (text only)</option></select></div>
+      </div>
+      <div class="row">
+        <div><label>KV Cache Slots (<code>-np</code>) <span class="qtip" data-tip="How many apps stay hot in VRAM simultaneously. Apps are routed automatically by prompt prefix similarity — no manual slot IDs needed.">?</span></label><select id="c-parallel"><option value="1" selected>1 Slot (max cold pp)</option><option value="2">2 Slots (dual-app hot KV)</option><option value="3">3 Slots</option><option value="4">4 Slots</option><option value="5">5 Slots</option><option value="8">8 Slots</option></select></div>
+        <div><label>Per-Slot Cap <span class="qtip" data-tip="Optional hard token limit per slot so one huge chat cannot starve other apps. Dynamic lets apps share fluidly.">?</span></label><select id="c-kv-cap"><option value="0" selected>Dynamic (recommended)</option><option value="32768">32K max/slot</option><option value="65536">64K max/slot</option><option value="131072">128K max/slot</option></select></div>
+      </div>
+      <div class="toggle-row" data-tip="Lets multiple slots dynamically share one context pool instead of splitting it 50/50. Automatically enables --no-cache-idle-slots so idle apps are not wiped."><label for="c-kvu">Unified Shared KV Pool (<code>--kv-unified</code>)</label><input type="checkbox" id="c-kvu" checked/></div>
+      <div class="toggle-row" data-tip="Processes large prompts layer-by-layer on Betelgeuse so offloaded CPU MoE layers are uploaded once instead of per chunk — up to 3–10× faster prompt reading."><label for="c-lm">Layer-Major Prefill (<code>BEL_LAYER_MAJOR=1</code>)</label><input type="checkbox" id="c-lm" checked/></div>
+      <div class="toggle-row" data-tip="Caches the most frequently used CPU-offloaded MoE experts inside GPU VRAM to speed up generation."><label for="c-cache">GPU MoE Expert Cache (<code>--moe-cache-mib</code>)</label><input type="checkbox" id="c-cache" checked/></div>
+      <div class="toggle-row" data-tip="Uses the model's built-in Multi-Token Prediction (MTP) head with lossless probabilistic sampling for ~1.5–2.2× faster token generation."><label for="c-mtp">Speculative MTP (32K–256K)</label><input type="checkbox" id="c-mtp" checked/></div>
+      <div class="toggle-row" data-tip="Probes live free VRAM before starting and automatically retries with adjusted split, prefill-ubatch, offload, cache, or CPU vision if an OOM occurs."><label for="c-verify">Auto-detect VRAM &amp; self-heal OOMs</label><input type="checkbox" id="c-verify" checked/></div>
+      <div class="toggle-row" data-tip="Allow applying a new config even if a chat request is currently running."><label for="c-force">Force interrupt if busy</label><input type="checkbox" id="c-force"/></div>
+    </div>
+
+    <button class="primary" id="btn-apply" style="width:100%;padding:12px;margin-top:8px;font-size:14px" onclick="applyConfig()" data-tip="Writes the config, measures live free VRAM, starts the model, automatically retries if VRAM is tight, and runs a quick sanity check.">⚡ Auto-Configure &amp; Start Server</button>
+    <div id="phase-easy" class="hint easy-only" style="margin-top:8px;text-align:center;color:var(--am)">Ready</div>
+
+    <div class="endpoint-box" data-tip="Paste this URL as the OpenAI-compatible Base URL in Open WebUI, OpenCode, Cline, or OpenSky (API key blank). Routing through this Tap Proxy lets the Live Monitor show thoughts & screenshots.">
+      <div><strong>Connect your AI app to:</strong> <code id="tap-url-box" style="color:var(--a);font-size:13px">http://127.0.0.1:18088/v1</code> <span class="hint">(plain http://, no API key)</span></div>
+      <button onclick="copyTap()" id="btn-copy">Copy URL</button>
+    </div>
   </div>
 
-  <div style="display:flex;flex-direction:column;gap:14px">
+  <div class="adv-only" style="display:flex;flex-direction:column;gap:14px">
     <div class="card">
-      <div class="flex-between"><h2 style="margin:0">Automated Plan Preview</h2><span id="phase-txt" style="font-size:12px;color:var(--am)">Idle</span></div>
+      <div class="flex-between"><h2 style="margin:0">Automated Plan Preview <span class="qtip" data-tip="Exact hardware-adapted flags that will be written to models.ini and launched when you click Auto-Configure & Start.">?</span></h2><span id="phase-txt" style="font-size:12px;color:var(--am)">Idle</span></div>
       <div class="plan-box" id="plan-box" style="margin-top:8px">Loading...</div>
     </div>
     <div class="card">
-      <div class="flex-between"><h2 style="margin:0">Auto-Tune Log &amp; Router Logs</h2><div><button onclick="setLogMode('apply')">Auto-Tune</button> <button onclick="setLogMode('router')">Router Logs</button></div></div>
+      <div class="flex-between"><h2 style="margin:0">Auto-Tune Log &amp; Router Logs <span class="qtip" data-tip="Switch between the self-healing tuner's step-by-step decisions and raw llama-server/bel-server logs.">?</span></h2><div><button onclick="setLogMode('apply')">Auto-Tune</button> <button onclick="setLogMode('router')">Router Logs</button></div></div>
       <div class="log-box" id="log-box" style="margin-top:8px"></div>
     </div>
   </div>
 </div>
 
+<!-- Floating Tooltip -->
+<div id="tip-float"></div>
+
+<!-- Interactive 5-Step Tutorial Modal -->
+<div class="modal-bg" id="tour-bg" onclick="if(event.target===this)closeTour()">
+  <div class="modal">
+    <div class="flex-between"><span style="font-size:12px;color:var(--a);font-weight:700" id="tour-step-lbl">STEP 1 OF 5</span><button onclick="closeTour()">✕</button></div>
+    <h3 id="tour-title"></h3>
+    <p id="tour-body" style="color:#d2daed;line-height:1.55;margin:8px 0"></p>
+    <div class="step-dots" id="tour-dots"></div>
+    <div class="flex-between" style="margin-top:14px">
+      <button onclick="tourMove(-1)" id="tour-prev">← Back</button>
+      <button class="primary" onclick="tourMove(1)" id="tour-next">Next →</button>
+    </div>
+  </div>
+</div>
+
 <script>
-let selectedCtx = 131072, logMode = 'apply', selectedTid = null, lastNewestTid = null, tapUrl = '', monTimer = null;
+let selectedCtx = 131072, logMode = 'apply', selectedTid = null, lastNewestTid = null, tapUrl = '', monTimer = null, tourIdx = 0;
 const api = async (p, o={}) => (await fetch(p, o)).json();
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
+const TOUR = [
+  { t: "1. Automatic Hardware Detection", b: "At the top, you'll see every GPU detected on your computer (works with 1, 2, 3, 4, 6+ GPUs), plus free RAM & swap. This tool automatically puts your fastest/largest GPU first and picks safe starting memory splits for your exact machine." },
+  { t: "2. Pick a Model & One-Click Mode", b: "Choose a model from your config (or pick 'Custom GGUF Path...' to paste any .gguf file). Then choose a memory window (128K–256K is great for coding) and pick 'Fast Single-App', 'Two Apps Hot (Shared KV)', or 'Deep Research (512K)'." },
+  { t: "3. Click Auto-Configure & Start", b: "The control panel measures your live free VRAM (accounting for open browsers/games/IDEs), launches the model, and if it hits an OOM or buffer error, automatically retries up to 8 times adjusting split, prefill batch, CPU offload, cache, and vision — then saves the working setup." },
+  { t: "4. Connect Your AI Apps to the Tap Proxy", b: "Point Open WebUI, OpenCode, Cline, or OpenSky to the Tap Proxy URL (http://127.0.0.1:18088/v1 — plain http://, blank API key). It passes traffic through with zero delay and unlocks the Live Thinking & Screenshot Monitor above." },
+  { t: "5. Watch Thoughts Live & Explore Advanced Mode", b: "Even if an app sends non-streaming requests, the monitor streams every thinking token, reply, screenshot, and tool call live into one clean resizable window (use S/M/L or ⛶ Expand). Switch to 'Advanced' anytime to inspect every flag and log — hover any '?' icon for a plain-English tip!" },
+];
+
+function openTour(i){ tourIdx = i||0; renderTour(); document.getElementById('tour-bg').classList.add('open'); }
+function closeTour(){ document.getElementById('tour-bg').classList.remove('open'); dismissWelcome(); }
+function tourMove(d){ if(tourIdx+d >= TOUR.length){ closeTour(); return; } tourIdx = Math.max(0, tourIdx+d); renderTour(); }
+function renderTour(){
+  const s = TOUR[tourIdx];
+  document.getElementById('tour-step-lbl').textContent = `STEP ${tourIdx+1} OF ${TOUR.length}`;
+  document.getElementById('tour-title').textContent = s.t;
+  document.getElementById('tour-body').textContent = s.b;
+  document.getElementById('tour-dots').innerHTML = TOUR.map((_,i)=>`<span class="${i<=tourIdx?'on':''}"></span>`).join('');
+  document.getElementById('tour-prev').disabled = tourIdx === 0;
+  document.getElementById('tour-next').textContent = tourIdx === TOUR.length-1 ? 'Finish ✓' : 'Next →';
+}
+function dismissWelcome(){ document.getElementById('welcome-banner').style.display='none'; try{localStorage.setItem('wb_welcomed','1');}catch(e){} }
+try{ if(localStorage.getItem('wb_welcomed')==='1') document.getElementById('welcome-banner').style.display='none'; }catch(e){}
+
+function setMode(m){
+  document.body.classList.toggle('mode-easy', m==='easy');
+  document.body.classList.toggle('mode-adv', m==='adv');
+  document.getElementById('m-easy').classList.toggle('active', m==='easy');
+  document.getElementById('m-adv').classList.toggle('active', m==='adv');
+  try{ localStorage.setItem('wb_mode', m); }catch(e){}
+}
+try{ const sm = localStorage.getItem('wb_mode'); if(sm==='adv') setMode('adv'); }catch(e){}
+
+function applyPreset(name){
+  document.querySelectorAll('.preset').forEach(b=>b.classList.remove('active'));
+  document.getElementById('pre-'+name).classList.add('active');
+  if(name==='single'){
+    document.getElementById('c-parallel').value='1'; document.getElementById('c-kvu').checked=false;
+    document.getElementById('c-lm').checked=true; document.getElementById('c-mtp').checked=true;
+  } else if(name==='multi'){
+    document.getElementById('c-parallel').value='2'; document.getElementById('c-kvu').checked=true;
+    document.getElementById('c-lm').checked=true; document.getElementById('c-mtp').checked=true;
+    if(selectedCtx < 131072) selectCtx(262144);
+  } else if(name==='deep'){
+    selectCtx(524288);
+    document.getElementById('c-parallel').value='1'; document.getElementById('c-kvu').checked=false;
+    document.getElementById('c-mtp').checked=false; document.getElementById('c-vision').value='auto';
+  }
+  refreshPlan();
+}
+function selectCtx(c){
+  selectedCtx = c;
+  document.querySelectorAll('.ctx-btn').forEach(x=>x.classList.toggle('active', Number(x.dataset.ctx)===c));
+}
+
+// Floating tooltip positioning (viewport-safe!)
+const tipEl = document.getElementById('tip-float');
+document.addEventListener('mouseover', e => {
+  const host = e.target.closest('[data-tip]');
+  if(!host || !host.dataset.tip){ tipEl.classList.remove('show'); return; }
+  tipEl.textContent = host.dataset.tip;
+  tipEl.classList.add('show');
+  const r = host.getBoundingClientRect();
+  let x = Math.min(window.innerWidth - 314, Math.max(10, r.left));
+  let y = r.bottom + 8;
+  if(y + 90 > window.innerHeight) y = Math.max(10, r.top - 86);
+  tipEl.style.left = x + 'px'; tipEl.style.top = y + 'px';
+});
+document.addEventListener('mouseout', e => { if(!e.relatedTarget || !e.relatedTarget.closest || !e.relatedTarget.closest('[data-tip]')) tipEl.classList.remove('show'); });
+
 function setPaneSize(h){ document.documentElement.style.setProperty('--pane-h',h); try{localStorage.setItem('wb_pane_h',h);}catch(e){} document.querySelectorAll('.sz-btn').forEach(b=>b.classList.toggle('active',b.dataset.sz===h)); document.querySelectorAll('#single-view .trace-pane[data-main="1"]').forEach(el=>el.style.height=''); }
 function toggleExpand(f){ const s=document.getElementById('mon-section'), b=document.getElementById('btn-expand'); const ex=typeof f==='boolean'?f:!s.classList.contains('expanded'); s.classList.toggle('expanded',ex); b.textContent=ex?'🗗 Contract':'⛶ Expand'; document.body.style.overflow=ex?'hidden':''; }
-document.addEventListener('keydown', e => { if(e.key==='Escape' && document.getElementById('mon-section').classList.contains('expanded')) toggleExpand(false); });
+document.addEventListener('keydown', e => { if(e.key==='Escape'){ closeTour(); if(document.getElementById('mon-section').classList.contains('expanded')) toggleExpand(false); } });
 try{ const sh=localStorage.getItem('wb_pane_h'); if(sh) setPaneSize(sh); }catch(e){}
-function copyTap(){ if(tapUrl) navigator.clipboard?.writeText(tapUrl); }
+function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); const b=document.getElementById('btn-copy'); b.textContent='Copied ✓'; setTimeout(()=>b.textContent='Copy URL',1500); }
 async function clearTraces(){ await fetch('/api/traces/clear',{method:'POST'}); pollMonitor(); }
 function setLogMode(m){ logMode=m; poll(); }
 function updatePaneText(el, txt){ if(el.textContent===txt) return; const st=(el.scrollHeight-el.scrollTop-el.clientHeight)<40; el.textContent=txt; if(st) el.scrollTop=el.scrollHeight; }
@@ -1299,19 +1459,18 @@ Safe Compaction Threshold: ${p.compaction_ctx.toLocaleString()} tokens`;
 async function applyConfig(){ logMode='apply'; const r=await api('/api/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(getReq())}); if(!r.ok) alert(r.error||'Apply failed'); }
 async function svcAction(action){ const r=await api('/api/service',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})}); if(!r.ok) alert(r.error||'Action failed'); }
 async function rollback(){ if(!confirm('Restore last-good snapshot?')) return; const r=await api('/api/rollback',{method:'POST'}); alert(r.ok?r.message:('Failed: '+r.error)); }
-
 function selectTurn(tid){ selectedTid=tid; const af=document.getElementById('c-autofollow'); if(af && tid!==lastNewestTid) af.checked=false; if(window._lastMon) renderTraces(window._lastMon); }
 
 function renderTraces(data){
   window._lastMon = data;
   tapUrl = data.tap_url || '';
-  document.getElementById('tap-url').textContent = tapUrl;
+  document.getElementById('tap-url-box').textContent = tapUrl;
   const bar = document.getElementById('turn-bar'), view = document.getElementById('single-view');
   const traces = data.traces || [];
   if(!traces.length){
     selectedTid=null; lastNewestTid=null;
-    bar.innerHTML = '<span class="hint">No turns yet on Tap Proxy</span>';
-    if(!view.dataset.empty){ view.dataset.empty='1'; view.innerHTML=`<div class="hint" style="padding:8px 0">Waiting for requests on <code>${esc(tapUrl)}</code>...</div>`; }
+    bar.innerHTML = '<span class="hint">No turns captured yet on the Tap Proxy.</span>';
+    if(!view.dataset.empty){ view.dataset.empty='1'; view.innerHTML=`<div class="hint" style="padding:6px 0">Waiting for requests on <code>${esc(tapUrl)}</code>...</div>`; }
     return;
   }
   const newest = traces[0], af = document.getElementById('c-autofollow');
@@ -1322,13 +1481,12 @@ function renderTraces(data){
     const dc = t.status==='thinking'?'think':(t.status==='prefill'||t.status==='answering'||t.status==='tool_call')?'live':(t.status==='error'||t.status==='cancelled')?'err':'ok';
     return `<button class="turn-pill${act}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${(t.images||[]).length?' · '+t.images.length+'🖼':''}</button>`;
   }).join('');
-
   const t = traces.find(x=>x.id===selectedTid) || newest;
   if(view.dataset.empty){ delete view.dataset.empty; view.innerHTML=''; }
   let el = view.querySelector('.trace-item');
   if(!el){
     el = document.createElement('div'); el.className='trace-item';
-    el.innerHTML = `<div class="flex-between" style="flex-wrap:wrap;gap:6px"><div><strong data-r="title"></strong> <span class="badge" data-r="badge"></span> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div><div style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--m)" data-r="stats"></div></div><div style="color:var(--r);font-size:12px;margin-top:4px;display:none" data-r="err"></div><div class="shot-strip" data-r="imgs" style="display:none"></div><div class="trace-grid"><div><div style="font-size:11px;color:#8cb4ff;font-weight:700;margin-bottom:3px">THINKING (reasoning_content / &lt;think&gt;)</div><div class="trace-pane think" data-r="think" data-main="1"></div></div><div><div style="font-size:11px;color:var(--g);font-weight:700;margin-bottom:3px">REPLY &amp; TOOL CALLS</div><div class="trace-pane ans" data-r="ans" data-main="1"></div></div></div><details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:var(--m)" data-r="psum"></summary><div class="trace-pane" style="margin-top:4px;height:140px" data-r="prompt"></div></details>`;
+    el.innerHTML = `<div class="flex-between"><div><strong data-r="title"></strong> <span class="badge" data-r="badge"></span> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div><div style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--m)" data-r="stats"></div></div><div style="color:var(--r);font-size:12px;margin-top:4px;display:none" data-r="err"></div><div class="shot-strip" data-r="imgs" style="display:none"></div><div class="trace-grid"><div><div style="font-size:11px;color:#8cb4ff;font-weight:700;margin-bottom:3px">THINKING (live)</div><div class="trace-pane think" data-r="think" data-main="1"></div></div><div><div style="font-size:11px;color:var(--g);font-weight:700;margin-bottom:3px">REPLY &amp; TOOL CALLS</div><div class="trace-pane ans" data-r="ans" data-main="1"></div></div></div><details style="margin-top:6px"><summary style="cursor:pointer;font-size:11px;color:var(--m)" data-r="psum"></summary><div class="trace-pane" style="margin-top:4px;height:140px" data-r="prompt"></div></details>`;
     view.appendChild(el);
   }
   const tcs = (t.tool_calls||[]).map(tc=>`${tc.name||'tool'}(${tc.arguments||''})`).join('\n');
@@ -1355,16 +1513,24 @@ function renderTraces(data){
   updatePaneText(el.querySelector('[data-r="prompt"]'), (t.messages_tail||[]).map(m=>`[${m.role}] ${m.text}`).join('\n---\n'));
 }
 
-function renderGpuCards(gpus){
+function renderGpuCards(gpus, gpuErr){
   const grid = document.getElementById('gpu-grid');
   grid.querySelectorAll('.gpu-dyn').forEach(e=>e.remove());
-  const ctrlCard = grid.lastElementChild;
-  (gpus||[]).forEach(g => {
+  const ctrlCard = document.getElementById('ctrl-card');
+  const warn = document.getElementById('hw-warn');
+  if(!gpus || !gpus.length){
+    warn.style.display = 'block';
+    warn.textContent = gpuErr ? `GPU telemetry unavailable: ${gpuErr} (if you recently updated NVIDIA drivers, reboot to reload the kernel module).` : 'No NVIDIA GPUs detected — running in CPU/manual mode.';
+    return;
+  }
+  warn.style.display = 'none';
+  gpus.forEach(g => {
     const pct = g.total_mib ? Math.round((g.used_mib/g.total_mib)*100) : 0;
     const cls = g.free_mib < 256 ? 'red' : (pct > 85 ? 'amber' : '');
     const div = document.createElement('div');
     div.className = 'card gpu-dyn';
-    div.innerHTML = `<div class="flex-between"><h2 style="margin:0">GPU ${g.index} (${esc(g.name)})</h2><span style="font-size:12px;color:var(--m)">${g.temp_c}°C · PCIe Gen${g.pcie_gen_max}x${g.pcie_width_cur}</span></div><div style="font-size:12px;margin-top:6px">VRAM: ${g.used_mib} / ${g.total_mib} MiB (${g.free_mib} MiB free)</div><div class="bar-bg"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div><div style="font-size:12px">Util: ${g.util_pct}%</div>`;
+    div.dataset.tip = `Physical GPU ${g.index}: ${g.name}. PCIe Gen${g.pcie_gen_max} x${g.pcie_width_cur}. Keeping >= 256 MiB free keeps CUDA Graphs active.`;
+    div.innerHTML = `<div class="flex-between"><h2 style="margin:0">GPU ${g.index} · ${esc(g.name.replace('NVIDIA GeForce ',''))}</h2><span style="font-size:11.5px;color:var(--m)">${g.temp_c}°C · Gen${g.pcie_gen_max}x${g.pcie_width_cur}</span></div><div style="font-size:12px;margin-top:6px">${g.used_mib} / ${g.total_mib} MiB (${g.free_mib} free)</div><div class="bar-bg"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div><div style="font-size:12px;color:var(--m)">Util: ${g.util_pct}%</div>`;
     grid.insertBefore(div, ctrlCard);
   });
 }
@@ -1377,15 +1543,15 @@ async function poll(){
     document.getElementById('txt-svc').textContent = `Router: ${s.service}`;
     const ld = (s.models||[]).filter(m=>m.status==='loaded').map(m=>m.id);
     document.getElementById('dot-model').className = 'dot '+(ld.length?'green':'');
-    document.getElementById('txt-model').textContent = ld.length?`Loaded: ${ld.join(', ')}`:'Loaded: idle';
+    document.getElementById('txt-model').textContent = ld.length?`Loaded: ${ld.join(', ')}`:'Idle';
     document.getElementById('pill-env').textContent = `${s.service_info.mode} · CUDA=${s.service_info.cuda_visible_devices}`;
     if(s.mem) document.getElementById('pill-ram').textContent = `RAM Free: ${(s.mem.mem_avail_mb/1024).toFixed(1)}G · Swap: ${(s.mem.swap_used_mb/1024).toFixed(1)}G`;
     document.getElementById('active-bin').textContent = `Binary: ${s.service_info.binary || '(set in config.local.json)'}`;
-    renderGpuCards(s.gpus);
+    renderGpuCards(s.gpus, s.gpu_error);
     document.getElementById('btn-apply').disabled = s.worker.busy;
     document.getElementById('phase-txt').textContent = s.worker.phase;
-    const lb = document.getElementById('log-box');
-    updatePaneText(lb, logMode==='router'?(s.router_logs||''):(s.worker.logs||[]).join('\n'));
+    document.getElementById('phase-easy').textContent = s.worker.phase;
+    updatePaneText(document.getElementById('log-box'), logMode==='router'?(s.router_logs||''):(s.worker.logs||[]).join('\n'));
   }catch(e){}
 }
 
@@ -1396,11 +1562,10 @@ async function pollMonitor(){
     renderTraces(m);
     const sp = document.getElementById('slot-pill'), slots = m.slots||[], ci = m.child||{};
     if(slots.length){
-      const ap = slots.some(s=>s.is_processing);
-      if(ap) busy = true;
+      const ap = slots.some(s=>s.is_processing); if(ap) busy = true;
       sp.textContent = `:${ci.port||'?'} ` + slots.map(s=>`S${s.id}[${s.is_processing?'PROC dec='+s.n_decoded:'IDLE'} ${(s.n_context_tokens||s.n_prompt_tokens||0).toLocaleString()}t]`).join(' | ');
       sp.style.color = ap?'var(--am)':'var(--g)'; sp.style.borderColor = ap?'var(--am)':'var(--g)';
-    } else { sp.textContent = ci.id?`Loaded ${ci.id}`:'No model loaded'; sp.style.color='var(--m)'; sp.style.borderColor='var(--b)'; }
+    } else { sp.textContent = ci.id?`Loaded ${ci.id}`:'Idle'; sp.style.color='var(--m)'; sp.style.borderColor='var(--b)'; }
     if((m.active_count||0)>0) busy = true;
     updatePaneText(document.getElementById('events-box'), (m.events||[]).join('\n'));
   }catch(e){}
@@ -1414,13 +1579,12 @@ async function init(){
   const opts = Object.entries(s.models_cfg||{}).map(([k,v])=>`<option value="${esc(k)}">${esc(v.label||k)}</option>`);
   opts.push('<option value="__custom__">Custom GGUF Path...</option>');
   sel.innerHTML = opts.join('');
-  document.querySelectorAll('.ctx-btn').forEach(b=>b.onclick=()=>{ document.querySelectorAll('.ctx-btn').forEach(x=>x.classList.remove('active')); b.classList.add('active'); selectedCtx=Number(b.dataset.ctx); refreshPlan(); });
+  document.querySelectorAll('.ctx-btn').forEach(b=>b.onclick=()=>{ selectCtx(Number(b.dataset.ctx)); refreshPlan(); });
   document.querySelectorAll('select,input').forEach(e=>e.addEventListener('input', refreshPlan));
   refreshPlan(); poll(); pollMonitor(); setInterval(poll, 2000);
 }
 init();
 </script></body></html>"""
-
 
 class ReuseHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -1448,9 +1612,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(raw)
         elif u.path == "/api/status":
             want_logs = "logs=1" in (u.query or "")
+            _gpus, _gerr = hw.detect_gpus_with_status()
             self._json({
                 "service": ROUTER.status(), "service_info": ROUTER.service_info(),
-                "gpus": hw.detect_gpus(), "mem": hw.read_system_memory(),
+                "gpus": _gpus, "gpu_error": _gerr, "mem": hw.read_system_memory(),
                 "models": get_router_models(), "models_cfg": CFG["models"],
                 "worker": WORKER.snapshot(), "router_logs": ROUTER.tail_logs(90) if want_logs else "",
             })
