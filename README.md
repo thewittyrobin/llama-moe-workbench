@@ -86,5 +86,17 @@ Measured on **RTX 5060 Ti (16 GB, PCIe 4.0 x8) + RTX 3070 Ti (8 GB, PCIe 3.0 x4)
 - **Does it require `systemd`?**
   No. Set `"process_mode": "auto"` (default) or `"subprocess"` in `config.local.json` and `moe_control.py` will manage `llama-server`/`bel-server` directly.
 
+---
+
+## Security Hardening (Built-In)
+
+Running local AI control panels alongside everyday web browsing carries real localhost risks (cross-site CSRF, DNS rebinding, and INI/systemd injection). `moe_control.py` protects against all of them out of the box:
+
+- **Strict Loopback Binding & Anti-DNS-Rebinding:** binds strictly to `127.0.0.1` (refuses `0.0.0.0`/LAN unless `--allow-remote` is explicitly passed) and validates the HTTP `Host` header on every `:8788` and `:18088` request.
+- **Per-Session 256-Bit CSRF Token + `Origin`/`Referer` Checks:** every state-changing `POST` endpoint requires both same-origin headers and a cryptographic `X-Workbench-Token` generated fresh on startup.
+- **Anti-Injection Input Validation:** rejects newlines/control characters, enforces `.gguf` + existing-file checks, locks executable binaries to `config.local.json` only, caps request body sizes, and sets `0600` file permissions on written configs.
+- **Tap Proxy Endpoint Allowlist & Privacy Pause:** `:18088` only forwards inference endpoints (`/v1/*`, `/health`, `/models`, `/props`, `/tokenize`, `/detokenize`) and includes a one-click **Pause Capture** button so prompts/screenshots aren't stored in RAM when desired.
+- **Hardened Browser Headers:** `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and strict `Content-Security-Policy`.
+
 ## License
 MIT

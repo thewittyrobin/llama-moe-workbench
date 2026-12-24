@@ -21,6 +21,8 @@ import json
 import math
 import os
 import re
+import hmac
+import secrets
 import shutil
 import signal
 import subprocess
@@ -50,6 +52,63 @@ ROUTER_PORT = int(CFG.get("router_port", 18081))
 ROUTER_URL = f"http://{ROUTER_HOST}:{ROUTER_PORT}"
 UI_PORT = int(CFG.get("ui_port", 8788))
 TAP_PORT = int(CFG.get("tap_port", 18088))
+
+CSRF_TOKEN = secrets.token_urlsafe(32)
+ALLOW_REMOTE = False
+ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+TAP_ALLOWED_PREFIXES = ("/v1/", "/health", "/models", "/props", "/tokenize", "/detokenize")
+MAX_UI_BODY_BYTES = 1 * 1024 * 1024      # 1 MiB
+MAX_TAP_BODY_BYTES = 64 * 1024 * 1024    # 64 MiB (multimodal screenshots)
+
+
+def _is_loopback_host(host_hdr):
+    if ALLOW_REMOTE:
+        return True
+    if not host_hdr:
+        return False
+    h = host_hdr.strip().lower()
+    if h.startswith("[::1]"):
+        return h == "[::1]" or h.startswith("[::1]:")
+    host_only = h.split(":", 1)[0]
+    return host_only in ALLOWED_HOSTS
+
+
+def _origin_ok(headers, port):
+    if ALLOW_REMOTE:
+        return True
+    for hk in ("Origin", "Referer"):
+        val = headers.get(hk)
+        if not val:
+            continue
+        u = urlparse(val)
+        if u.scheme not in ("http", "https"):
+            return False
+        if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        if u.port and u.port != port:
+            return False
+    return True
+
+
+def _sanitize_single_line(val, field_name):
+    s = str(val or "").strip()
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid control character in {field_name}")
+    return s
+
+
+def _validate_gguf_path(path_str, field_name, required=False):
+    s = _sanitize_single_line(path_str, field_name)
+    if not s:
+        if required:
+            raise ValueError(f"Missing required {field_name}")
+        return ""
+    p = Path(hw.expand(s)).resolve()
+    if p.suffix.lower() != ".gguf":
+        raise ValueError(f"{field_name} must end in .gguf")
+    if not p.is_file():
+        raise ValueError(f"{field_name} not found: {p}")
+    return str(p)
 
 
 def use_systemd():
@@ -400,7 +459,72 @@ def save_last_good():
         shutil.copy2(SERVICE_PATH, SNAPSHOT_DIR / "router.last-good.service")
 
 
+def _upsert_ini_section(in_lines, sec_name, updates, removes):
+    out, in_sec, seen, found = [], False, set(), False
+
+    def flush():
+        blanks = []
+        while out and out[-1].strip() == "":
+            blanks.append(out.pop())
+        for k, v in updates.items():
+            if k not in seen:
+                out.append(f"{k} = {v}")
+        out.extend(reversed(blanks))
+
+    for ln in in_lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_sec:
+                flush()
+            in_sec = (s == f"[{sec_name}]")
+            if in_sec:
+                found = True
+            out.append(ln)
+            continue
+        if in_sec and "=" in ln:
+            k = ln.split("=", 1)[0].strip()
+            if k in removes:
+                continue
+            if k in updates:
+                out.append(f"{k} = {updates[k]}")
+                seen.add(k)
+                continue
+        out.append(ln)
+    if in_sec:
+        flush()
+    if not found:
+        if out and out[-1].strip() != "":
+            out.append("")
+        out.append(f"[{sec_name}]")
+        for k, v in updates.items():
+            out.append(f"{k} = {v}")
+    return out
+
+
+def _chmod_600(path):
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
 def write_plan_files(plan):
+    # Strict anti-injection validation before writing systemd unit or INI
+    model_id = _sanitize_single_line(plan["model_id"], "model_id")
+    if not re.match(r"^[A-Za-z0-9._-]{1,80}$", model_id):
+        raise ValueError("Invalid model_id characters")
+    plan["model_id"] = model_id
+    plan["model"] = _validate_gguf_path(plan["model"], "model", required=True)
+    plan["lora"] = _validate_gguf_path(plan.get("lora", ""), "lora", required=False)
+    plan["mmproj"] = _validate_gguf_path(plan.get("mmproj", ""), "mmproj", required=False)
+
+    # Lock binary strictly to configured/detected binaries (never arbitrary HTTP input)
+    allowed_bins = {str(Path(hw.expand(v)).resolve()) for v in CFG.get("binaries", {}).values() if v and Path(hw.expand(v)).exists()}
+    bin_resolved = str(Path(hw.expand(plan["binary"])).resolve())
+    if allowed_bins and bin_resolved not in allowed_bins:
+        raise ValueError("Refusing to launch unconfigured binary path")
+    plan["binary"] = bin_resolved
+
     if plan["mtp"] and plan["pub"] > plan["batch"]:
         plan["batch"] = plan["pub"]
     ot_expr, entropy_ot = hw.build_override_tensor(plan["ncmoe"], plan["model"], plan.get("high_entropy_layers"))
@@ -410,7 +534,10 @@ def write_plan_files(plan):
     if use_systemd():
         env_lines = ""
         if plan["cuda_visible_devices"]:
-            env_lines += f'Environment="CUDA_VISIBLE_DEVICES={plan["cuda_visible_devices"]}"\n'
+            cdev = _sanitize_single_line(plan["cuda_visible_devices"], "cuda_visible_devices")
+            if not re.match(r"^[0-9,]+$", cdev):
+                raise ValueError("Invalid CUDA_VISIBLE_DEVICES format")
+            env_lines += f'Environment="CUDA_VISIBLE_DEVICES={cdev}"\n'
         if plan["layer_major"] and plan["caps"]["is_betelgeuse"]:
             env_lines += 'Environment="BEL_LAYER_MAJOR=1"\n'
         SERVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -423,75 +550,99 @@ def write_plan_files(plan):
             "[Install]\nWantedBy=default.target\n",
             encoding="utf-8",
         )
+        _chmod_600(SERVICE_PATH)
 
     INI_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lines = INI_PATH.read_text(encoding="utf-8").splitlines() if INI_PATH.exists() else ["version = 1", "", "[*]"]
     threads = max(2, int(plan.get("threads", hw.recommended_threads(False))))
-    gsec = [
-        "version = 1", "", "[*]",
-        "n-gpu-layers = 999", "main-gpu = 0", "flash-attn = on",
-        f"threads = {threads}", f"threads-batch = {threads}",
-        f"parallel = {plan['parallel']}", "jinja = true",
-        f"sleep-idle-seconds = {plan['idle_seconds']}",
-    ]
+
+    g_upd = {
+        "n-gpu-layers": "999", "main-gpu": "0", "flash-attn": "on",
+        "threads": str(threads), "threads-batch": str(threads),
+        "parallel": str(plan["parallel"]), "jinja": "true",
+        "sleep-idle-seconds": str(plan["idle_seconds"]),
+    }
+    g_rem = set()
     if plan["kv_unified"] and plan["parallel"] > 1:
-        gsec.append("kv-unified = true")
+        g_upd["kv-unified"] = "true"
         if plan["caps"]["no_cache_idle_slots"]:
-            gsec.extend(["no-cache-idle-slots = true", "cache-ram = 0"])
+            g_upd["no-cache-idle-slots"] = "true"
+            g_upd["cache-ram"] = "0"
+            g_rem.add("cache-idle-slots")
         if plan["kv_per_slot"] > 0 and plan["caps"]["kv_unified_per_slot"]:
-            gsec.append(f"kv-unified-per-slot = {plan['kv_per_slot']}")
-
-    sec = gsec + [
-        "", f"[{plan['model_id']}]",
-        f"model = {plan['model']}",
-        f"ctx-size = {plan['ctx']}",
-        f"cache-type-k = {plan['kv']}",
-        f"cache-type-v = {plan['kv_v']}",
-        f"batch-size = {plan['batch']}",
-        f"ubatch-size = {plan['ubatch']}",
-        f"override-tensor = {plan['override_tensor']}",
-        "temp = 1.0", "top-p = 0.95", "top-k = 20", "min-p = 0.0",
-    ]
-    if plan["caps"]["load_mode"] and plan["load_mode"]:
-        sec.append(f"load-mode = {plan['load_mode']}")
-    if plan["caps"]["lazy_mode"]:
-        sec.append("lazy-mode = on")
-    if plan["split_parts"]:
-        sec.extend(["split-mode = layer", "tensor-split = " + ",".join(f"{x:.2f}" for x in plan["split_parts"])])
-    elif plan["mmproj_dev"] == "CUDA1":
-        sec.extend(["split-mode = layer", "tensor-split = 19.00,0.01"])
-    else:
-        sec.append("split-mode = none")
-    if plan["lora"]:
-        sec.append(f"lora = {plan['lora']}")
-    if plan["ncmoe"] > 0 and not plan["entropy_ot"]:
-        sec.append(f"n-cpu-moe = {plan['ncmoe']}")
-    if plan["cache_mib"] > 0 and plan["caps"]["moe_cache"]:
-        sec.extend([f"moe-cache-mib = {plan['cache_mib']}", "moe-cache-cpu-share = 0.00"])
-    if plan["pub"] > 0 and plan["caps"]["prefill_ubatch"]:
-        sec.extend(["prefill-min-tokens = 4096", f"prefill-ubatch = {plan['pub']}"])
-    if plan["kv_host_mib"] > 0 and plan["caps"]["kv_host"]:
-        sec.extend([f"kv-host-mib = {plan['kv_host_mib']}", "kv-hot-mib = 96", "cache-ram = 0"])
-        if plan["caps"]["fit"]:
-            sec.append("fit = off")
-    if plan["mtp"]:
-        sec.extend(["spec-type = draft-mtp", "spec-draft-n-max = 2"])
-        if plan["caps"]["spec_probabilistic"]:
-            sec.extend(["spec-draft-sampling = probabilistic", "spec-draft-p-min = 0"])
-        if plan["caps"]["draft_kv_types"]:
-            sec.extend(["cache-type-k-draft = q4_0", "cache-type-v-draft = q4_0"])
-    if plan["mmproj"]:
-        sec.append(f"mmproj = {plan['mmproj']}")
-        if plan["mmproj_dev"] and plan["mmproj_dev"].startswith("CUDA"):
-            sec.append("mmproj-offload = true")
-            if plan["caps"]["mmproj_device"]:
-                sec.append(f"mmproj-device = {plan['mmproj_dev']}")
+            g_upd["kv-unified-per-slot"] = str(plan["kv_per_slot"])
         else:
-            sec.append("no-mmproj-offload = true")
+            g_rem.add("kv-unified-per-slot")
+    else:
+        g_rem.update({"kv-unified", "kv-unified-per-slot", "no-cache-idle-slots", "cache-ram"})
+    lines = _upsert_ini_section(lines, "*", g_upd, g_rem)
+
+    m_upd = {
+        "model": plan["model"], "ctx-size": str(plan["ctx"]),
+        "cache-type-k": plan["kv"], "cache-type-v": plan["kv_v"],
+        "batch-size": str(plan["batch"]), "ubatch-size": str(plan["ubatch"]),
+        "override-tensor": plan["override_tensor"],
+        "temp": "1.0", "top-p": "0.95", "top-k": "20", "min-p": "0.0",
+    }
+    m_rem = {
+        "load-mode", "lazy-mode", "split-mode", "tensor-split", "lora", "n-cpu-moe",
+        "moe-cache-mib", "moe-cache-cpu-share", "prefill-min-tokens", "prefill-ubatch",
+        "kv-host-mib", "kv-hot-mib", "cache-ram", "fit", "spec-type", "spec-draft-n-max",
+        "spec-draft-sampling", "spec-draft-p-min", "cache-type-k-draft", "cache-type-v-draft",
+        "mmproj", "mmproj-offload", "mmproj-device", "no-mmproj-offload", "image-max-tokens",
+    }
+    if plan["caps"]["load_mode"] and plan["load_mode"]:
+        m_upd["load-mode"] = plan["load_mode"]; m_rem.discard("load-mode")
+    if plan["caps"]["lazy_mode"]:
+        m_upd["lazy-mode"] = "on"; m_rem.discard("lazy-mode")
+    if plan["split_parts"]:
+        m_upd["split-mode"] = "layer"; m_rem.discard("split-mode")
+        m_upd["tensor-split"] = ",".join(f"{x:.2f}" for x in plan["split_parts"]); m_rem.discard("tensor-split")
+    elif plan["mmproj_dev"] == "CUDA1":
+        m_upd["split-mode"] = "layer"; m_rem.discard("split-mode")
+        m_upd["tensor-split"] = "19.00,0.01"; m_rem.discard("tensor-split")
+    else:
+        m_upd["split-mode"] = "none"; m_rem.discard("split-mode")
+    if plan["lora"]:
+        m_upd["lora"] = plan["lora"]; m_rem.discard("lora")
+    if plan["ncmoe"] > 0 and not plan["entropy_ot"]:
+        m_upd["n-cpu-moe"] = str(plan["ncmoe"]); m_rem.discard("n-cpu-moe")
+    if plan["cache_mib"] > 0 and plan["caps"]["moe_cache"]:
+        m_upd["moe-cache-mib"] = str(plan["cache_mib"]); m_rem.discard("moe-cache-mib")
+        m_upd["moe-cache-cpu-share"] = "0.00"; m_rem.discard("moe-cache-cpu-share")
+    if plan["pub"] > 0 and plan["caps"]["prefill_ubatch"]:
+        m_upd["prefill-min-tokens"] = "4096"; m_rem.discard("prefill-min-tokens")
+        m_upd["prefill-ubatch"] = str(plan["pub"]); m_rem.discard("prefill-ubatch")
+    if plan["kv_host_mib"] > 0 and plan["caps"]["kv_host"]:
+        m_upd["kv-host-mib"] = str(plan["kv_host_mib"]); m_rem.discard("kv-host-mib")
+        m_upd["kv-hot-mib"] = "96"; m_rem.discard("kv-hot-mib")
+        m_upd["cache-ram"] = "0"; m_rem.discard("cache-ram")
+        if plan["caps"]["fit"]:
+            m_upd["fit"] = "off"; m_rem.discard("fit")
+    if plan["mtp"]:
+        m_upd["spec-type"] = "draft-mtp"; m_rem.discard("spec-type")
+        m_upd["spec-draft-n-max"] = "2"; m_rem.discard("spec-draft-n-max")
+        if plan["caps"]["spec_probabilistic"]:
+            m_upd["spec-draft-sampling"] = "probabilistic"; m_rem.discard("spec-draft-sampling")
+            m_upd["spec-draft-p-min"] = "0"; m_rem.discard("spec-draft-p-min")
+        if plan["caps"]["draft_kv_types"]:
+            m_upd["cache-type-k-draft"] = "q4_0"; m_rem.discard("cache-type-k-draft")
+            m_upd["cache-type-v-draft"] = "q4_0"; m_rem.discard("cache-type-v-draft")
+    if plan["mmproj"]:
+        m_upd["mmproj"] = plan["mmproj"]; m_rem.discard("mmproj")
+        if plan["mmproj_dev"] and plan["mmproj_dev"].startswith("CUDA"):
+            m_upd["mmproj-offload"] = "true"; m_rem.discard("mmproj-offload")
+            if plan["caps"]["mmproj_device"]:
+                m_upd["mmproj-device"] = plan["mmproj_dev"]; m_rem.discard("mmproj-device")
+        else:
+            m_upd["no-mmproj-offload"] = "true"; m_rem.discard("no-mmproj-offload")
         if plan["image_max_tokens"] > 0 and plan["caps"]["image_max_tokens"]:
-            sec.append(f"image-max-tokens = {plan['image_max_tokens']}")
+            m_upd["image-max-tokens"] = str(plan["image_max_tokens"]); m_rem.discard("image-max-tokens")
 
-    INI_PATH.write_text("\n".join(sec) + "\n", encoding="utf-8")
-
+    # Preserve all sibling model sections already present in models.ini!
+    lines = _upsert_ini_section(lines, model_id, m_upd, m_rem)
+    INI_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _chmod_600(INI_PATH)
 
 class ControlWorker:
     """Live host-VRAM probing + 8-attempt multi-knob self-healing apply worker."""
@@ -778,6 +929,7 @@ class TapStore:
         self.img_order = deque(maxlen=max_images)
         self.seq = 0
         self.active_count = 0
+        self.paused = False
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -809,8 +961,15 @@ class TapStore:
             self.images.clear()
             self.img_order.clear()
 
+    def set_paused(self, val):
+        with self.lock:
+            self.paused = bool(val)
+            return self.paused
+
     def start_trace(self, path, req_obj):
         with self.lock:
+            if self.paused:
+                return None
             self.seq += 1
             tid = self.seq
             self.active_count += 1
@@ -940,7 +1099,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "traces": out}
 
 
 TAP = TapStore()
@@ -1004,8 +1163,23 @@ class TapProxyHandler(BaseHTTPRequestHandler):
         if tid is not None:
             TAP.finish_trace(tid, "done")
 
+    def _reject(self, code, msg):
+        eb = json.dumps({"error": {"message": msg}}).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(eb))); self.end_headers(); self.wfile.write(eb)
+
     def _forward(self):
+        if not _is_loopback_host(self.headers.get("Host", "")):
+            self._reject(403, "Forbidden: non-loopback Host header (DNS rebinding protection)")
+            return
+        req_path = urlparse(self.path).path
+        if not any(req_path == p.rstrip("/") or req_path.startswith(p) for p in TAP_ALLOWED_PREFIXES):
+            self._reject(403, f"Forbidden: endpoint '{req_path}' is not in the inference allowlist")
+            return
         length = int(self.headers.get("Content-Length", "0") or "0")
+        if length < 0 or length > MAX_TAP_BODY_BYTES:
+            self._reject(413, "Payload too large")
+            return
         body = self.rfile.read(length) if length > 0 else b""
         is_chat = self.command == "POST" and ("/chat/completions" in self.path or "/completions" in self.path)
         tid, client_stream, upgraded, orig_model, send_body = None, False, False, "", body
@@ -1227,6 +1401,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn active" data-sz="300px" onclick="setPaneSize('300px')" data-tip="Medium pane height (300px).">M</button>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
+        <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
       </div>
     </div>
@@ -1336,7 +1511,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 let selectedCtx = 131072, logMode = 'apply', selectedTid = null, lastNewestTid = null, tapUrl = '', monTimer = null, tourIdx = 0;
-const api = async (p, o={}) => (await fetch(p, o)).json();
+const WB_TOKEN = "__WB_CSRF_TOKEN__";
+const api = async (p, o={}) => {
+  const opts = Object.assign({}, o);
+  opts.headers = Object.assign({"X-Workbench-Token": WB_TOKEN}, o.headers || {});
+  return (await fetch(p, opts)).json();
+};
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 const TOUR = [
@@ -1413,7 +1593,8 @@ function toggleExpand(f){ const s=document.getElementById('mon-section'), b=docu
 document.addEventListener('keydown', e => { if(e.key==='Escape'){ closeTour(); if(document.getElementById('mon-section').classList.contains('expanded')) toggleExpand(false); } });
 try{ const sh=localStorage.getItem('wb_pane_h'); if(sh) setPaneSize(sh); }catch(e){}
 function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); const b=document.getElementById('btn-copy'); b.textContent='Copied ✓'; setTimeout(()=>b.textContent='Copy URL',1500); }
-async function clearTraces(){ await fetch('/api/traces/clear',{method:'POST'}); pollMonitor(); }
+async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
+async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
 function updatePaneText(el, txt){ if(el.textContent===txt) return; const st=(el.scrollHeight-el.scrollTop-el.clientHeight)<40; el.textContent=txt; if(st) el.scrollTop=el.scrollHeight; }
 
@@ -1464,6 +1645,8 @@ function selectTurn(tid){ selectedTid=tid; const af=document.getElementById('c-a
 function renderTraces(data){
   window._lastMon = data;
   tapUrl = data.tap_url || '';
+  const pb = document.getElementById('btn-pause');
+  if(pb) pb.textContent = data.paused ? '▶ Resume Capture' : '⏸ Pause Capture';
   document.getElementById('tap-url-box').textContent = tapUrl;
   const bar = document.getElementById('turn-bar'), view = document.getElementById('single-view');
   const traces = data.traces || [];
@@ -1593,22 +1776,48 @@ class ReuseHTTPServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): return
 
+    def _sec_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
+
     def _json(self, obj, code=200):
         raw = json.dumps(obj).encode("utf-8")
         self.send_response(code); self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store"); self._sec_headers()
+        self.send_header("Content-Length", str(len(raw)))
         self.end_headers(); self.wfile.write(raw)
 
+    def _check_access(self, require_csrf=False):
+        if not _is_loopback_host(self.headers.get("Host", "")):
+            self._json({"ok": False, "error": "Forbidden: invalid Host header"}, 403)
+            return False
+        if require_csrf:
+            if not _origin_ok(self.headers, UI_PORT):
+                self._json({"ok": False, "error": "Forbidden: cross-origin request blocked"}, 403)
+                return False
+            tok = self.headers.get("X-Workbench-Token", "")
+            if not hmac.compare_digest(tok, CSRF_TOKEN):
+                self._json({"ok": False, "error": "Forbidden: missing or invalid CSRF token"}, 403)
+                return False
+        return True
+
     def _body(self):
-        n = int(self.headers.get("Content-Length", "0"))
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n < 0 or n > MAX_UI_BODY_BYTES:
+            raise ValueError("Request body too large")
         return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
 
     def do_GET(self):
+        if not self._check_access(require_csrf=False):
+            return
         u = urlparse(self.path)
         if u.path == "/":
-            raw = HTML_PAGE.encode("utf-8")
+            raw = HTML_PAGE.replace("__WB_CSRF_TOKEN__", CSRF_TOKEN).encode("utf-8")
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store"); self._sec_headers()
+            self.send_header("Content-Length", str(len(raw)))
             self.end_headers(); self.wfile.write(raw)
         elif u.path == "/api/status":
             want_logs = "logs=1" in (u.query or "")
@@ -1638,8 +1847,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if not self._check_access(require_csrf=True):
+            return
         p = urlparse(self.path).path
-        body = self._body()
+        try:
+            body = self._body()
+        except Exception as ex:
+            self._json({"ok": False, "error": str(ex)}, 400)
+            return
         if p == "/api/plan":
             self._json(resolve_plan(body))
         elif p == "/api/apply":
@@ -1660,17 +1875,23 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/traces/clear":
             TAP.clear()
             self._json({"ok": True})
+        elif p == "/api/traces/pause":
+            paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
+            self._json({"ok": True, "paused": paused})
         else:
             self.send_error(404)
 
 
 def main():
-    global UI_PORT, TAP_PORT
+    global UI_PORT, TAP_PORT, ALLOW_REMOTE
     ap = argparse.ArgumentParser(description="Universal Auto-Adaptive LLM MoE Control Panel & Live Tap Proxy")
     ap.add_argument("--ui-port", type=int, default=UI_PORT)
     ap.add_argument("--tap-port", type=int, default=TAP_PORT)
+    ap.add_argument("--allow-remote", action="store_true", help="Allow non-loopback Host headers (use only behind trusted VPN/TLS)")
     args = ap.parse_args()
-    UI_PORT, TAP_PORT = args.ui_port, args.tap_port
+    UI_PORT, TAP_PORT, ALLOW_REMOTE = args.ui_port, args.tap_port, args.allow_remote
+    if ROUTER_HOST not in ("127.0.0.1", "localhost", "::1") and not ALLOW_REMOTE:
+        sys.exit(f"REFUSING to bind non-loopback host '{ROUTER_HOST}' without --allow-remote (security protection).")
 
     signal.signal(signal.SIGINT, lambda *_: (ROUTER.stop() if not use_systemd() else None, sys.exit(0)))
     signal.signal(signal.SIGTERM, lambda *_: (ROUTER.stop() if not use_systemd() else None, sys.exit(0)))
