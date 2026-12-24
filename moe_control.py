@@ -2228,25 +2228,93 @@ function renderBenchChart(){
     out += `<text x="${rx+4}" y="${pad.t+13}" fill="#10b981" font-size="9.5" font-family="monospace">40 t/s Fast</text>`;
   }
 
-  // Points
-  allRows.forEach((r, idx) => {
+  // Points (draw dots first, then collision-free labels on top layer)
+  const placedLabels = [];
+  const ptCircles = allRows.map(r => {
     const px = mx(Number(r[xk])), py = my(Number(r[yk]));
-    const col = colorOf(r.model_id);
     const rad = Math.max(5.5, Math.min(11, 5 + Math.log2(Math.max(16, r.ctx/1024)) - 3.5));
+    const lbl = `${r.model_id.replace('heretic_v3_','v3-').replace('heretic_fused','v2-fused')} ${r.ctx>=1048576?'1M':Math.round(r.ctx/1024)+'K'}`;
+    return { r, px, py, rad, lbl, col: colorOf(r.model_id) };
+  });
+
+  // Pass 1: dot circles
+  ptCircles.forEach(pt => {
+    const { r, px, py, rad, col } = pt;
     const isSel = r.key === _bSelKey;
     const swapCol = r.swap_mb <= 64 ? '#10b981' : '#f43f5e';
-    const shortLbl = `${r.model_id.replace('heretic_v3_','v3-').replace('heretic_fused','v2-fused')} ${r.ctx>=1048576?'1M':Math.round(r.ctx/1024)+'K'}`;
     out += `<g class="bpt" data-bkey="${esc(r.key)}" transform="translate(${px},${py})" style="cursor:pointer">`;
     out += `<circle r="${rad+3.5}" fill="none" stroke="${swapCol}" stroke-width="${isSel?2.2:1.2}" opacity="${isSel?1:0.55}"/>`;
     out += `<circle r="${rad}" fill="${col}" stroke="${isSel?'#fff':'#080c14'}" stroke-width="${isSel?2:1.2}"/>`;
-    if(_bShowLabels){
-      const lx = px > W * 0.76 ? -(rad + 6) : (rad + 6);
-      const anc = px > W * 0.76 ? 'end' : 'start';
-      out += `<text x="${lx}" y="3.5" text-anchor="${anc}" fill="${isSel?'#fff':'#dbe5f5'}" font-size="10" font-family="monospace" font-weight="${isSel?'700':'500'}" pointer-events="none">${esc(shortLbl)}</text>`;
-    }
     out += `</g>`;
   });
 
+  // Pass 2: collision-avoiding labels with dark halo + subtle leader line if nudged
+  if(_bShowLabels){
+    const labelH = 14;
+    const rectsOverlap = (a, b) => !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+    const circleOverlap = (rect, cx, cy, cr) => {
+      const nx = Math.max(rect.x1, Math.min(cx, rect.x2));
+      const ny = Math.max(rect.y1, Math.min(cy, rect.y2));
+      const dx = nx - cx, dy = ny - cy;
+      return (dx*dx + dy*dy) < (cr + 3) * (cr + 3);
+    };
+    const areaOverlap = (a, b) => {
+      const ox = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
+      const oy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
+      return ox * oy;
+    };
+    const plotRect = { x1: pad.left + 2, x2: W - pad.right - 2, y1: pad.top + 2, y2: pad.t + ph - 2 };
+
+    // Sort right-to-left/center-out priority doesn't matter much; selected first
+    const ordered = ptCircles.slice().sort((a, b) => (b.r.key === _bSelKey) - (a.r.key === _bSelKey));
+    let lblSvg = `<g class="bchart-labels" pointer-events="none">`;
+    ordered.forEach(pt => {
+      const { r, px, py, rad, lbl } = pt;
+      const isSel = r.key === _bSelKey;
+      const estW = Math.max(36, lbl.length * 6.3 + 6);
+      const gap = rad + 6;
+      const candidates = [
+        { tx: px + gap, ty: py + 3.5, anc: 'start',  dx: 0,  dy: 0,   bias: 0 },
+        { tx: px - gap, ty: py + 3.5, anc: 'end',    dx: 0,  dy: 0,   bias: 2 },
+        { tx: px,       ty: py - gap - 2, anc: 'middle', dx: 0, dy: -4, bias: 6 },
+        { tx: px,       ty: py + gap + 10, anc: 'middle', dx: 0, dy: 4, bias: 7 },
+        { tx: px + gap, ty: py - gap - 1, anc: 'start',  dx: 2, dy: -4, bias: 10 },
+        { tx: px - gap, ty: py - gap - 1, anc: 'end',    dx: -2, dy: -4, bias: 11 },
+        { tx: px + gap, ty: py + gap + 9, anc: 'start',  dx: 2, dy: 4,  bias: 12 },
+        { tx: px - gap, ty: py + gap + 9, anc: 'end',    dx: -2, dy: 4,  bias: 13 },
+        { tx: px,       ty: py - gap - 18, anc: 'middle', dx: 0, dy: -16, bias: 22 },
+        { tx: px,       ty: py + gap + 24, anc: 'middle', dx: 0, dy: 16,  bias: 24 },
+      ];
+      let best = null, bestScore = 1e18;
+      for(const c of candidates){
+        const x1 = c.anc==='start' ? c.tx : (c.anc==='end' ? c.tx - estW : c.tx - estW/2);
+        const x2 = x1 + estW;
+        const y1 = c.ty - 10, y2 = c.ty + 3;
+        const rect = { x1: x1 - 2, x2: x2 + 2, y1: y1 - 1, y2: y2 + 1 };
+        let score = c.bias;
+        if(rect.x1 < plotRect.x1) score += (plotRect.x1 - rect.x1) * 40 + 500;
+        if(rect.x2 > plotRect.x2) score += (rect.x2 - plotRect.x2) * 40 + 500;
+        if(rect.y1 < plotRect.y1) score += (plotRect.y1 - rect.y1) * 40 + 500;
+        if(rect.y2 > plotRect.y2) score += (rect.y2 - plotRect.y2) * 40 + 500;
+        for(const pr of placedLabels){
+          if(rectsOverlap(rect, pr)) score += 2000 + areaOverlap(rect, pr) * 3;
+        }
+        for(const oc of ptCircles){
+          if(oc.r.key === r.key) continue;
+          if(circleOverlap(rect, oc.px, oc.py, oc.rad + 3)) score += 1500;
+        }
+        if(score < bestScore){ bestScore = score; best = { c, rect }; }
+      }
+      placedLabels.push(best.rect);
+      const { tx, ty, anc, dy } = best.c;
+      if(Math.abs(dy) >= 12){
+        lblSvg += `<line x1="${px}" y1="${py}" x2="${tx}" y2="${ty - 3}" stroke="#475569" stroke-width="1" stroke-dasharray="2 2"/>`;
+      }
+      lblSvg += `<text x="${tx}" y="${ty}" text-anchor="${anc}" fill="${isSel?'#fff':'#e2e8f0'}" font-size="10.5" font-family="monospace" font-weight="${isSel?'700':'500'}" paint-order="stroke" stroke="#080c14" stroke-width="3.5" stroke-linejoin="round">${esc(lbl)}</text>`;
+    });
+    lblSvg += `</g>`;
+    out += lblSvg;
+  }
   svg.innerHTML = out;
   document.getElementById('bchart-legend').innerHTML = models.map(m => `<span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${colorOf(m)};margin-right:4px"></span>${esc(m)}</span>`).join('') + `<span style="opacity:.75">| Green ring = Zero-swap · Size = Context</span>`;
   document.getElementById('bchart-stats').textContent = `${allRows.length} configs plotted`;
