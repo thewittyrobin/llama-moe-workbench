@@ -1355,13 +1355,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
   #tip-float{position:fixed;z-index:10050;max-width:300px;padding:9px 11px;border-radius:8px;background:#0a0d14;border:1px solid #4864a3;color:#e6ecfb;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.6);pointer-events:none;opacity:0;transition:opacity .12s}
   #tip-float.show{opacity:1}
 
-  /* Tutorial modal */
-  .modal-bg{position:fixed;inset:0;z-index:10020;background:rgba(6,8,12,.82);display:none;align-items:center;justify-content:center;padding:16px}
-  .modal-bg.open{display:flex}
-  .modal{max-width:560px;width:100%;background:var(--card);border:1px solid #3d568f;border-radius:12px;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.65)}
-  .modal h3{margin:0 0 8px;font-size:18px}
-  .step-dots{display:flex;gap:6px;margin:12px 0}
-  .step-dots span{height:5px;flex:1;border-radius:4px;background:#262e42} .step-dots span.on{background:var(--a)}
+    /* Interactive Cross-Tab Spotlight Cutout Tour */
+  #tour-shield{position:fixed;inset:0;z-index:10010;display:none;background:transparent;cursor:pointer}
+  #tour-spot{position:fixed;z-index:10015;display:none;pointer-events:none;border-radius:10px;border:2px solid #5b8cff;box-shadow:0 0 0 9999px rgba(6,8,13,.76),0 0 26px rgba(91,140,255,.6);transition:left .24s ease,top .24s ease,width .24s ease,height .24s ease}
+  #tour-card{position:fixed;z-index:10025;display:none;width:min(410px,calc(100vw - 24px));background:var(--card);border:1px solid #4c73c4;border-radius:12px;padding:16px;box-shadow:0 16px 44px rgba(0,0,0,.78);transition:left .22s ease,top .22s ease}
+  #tour-card h3{margin:0 0 6px;font-size:16px;color:#fff}
+  .tour-tab-tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:700;background:#1e2d52;color:#9bc0ff;margin-left:6px}
+  .step-dots{display:flex;gap:5px;margin:10px 0 12px}
+  .step-dots span{height:4px;flex:1;border-radius:4px;background:#262e42} .step-dots span.on{background:var(--a)}
 </style></head>
 <body class="mode-easy">
 <header>
@@ -1371,7 +1372,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button id="m-easy" class="active" onclick="setMode('easy')">Easy</button>
       <button id="m-adv" onclick="setMode('adv')">Advanced</button>
     </div>
-    <button onclick="openTour(0)" data-tip="Open the 5-step beginner walkthrough showing how to pick a model, auto-tune it, and connect your AI apps.">? Guide</button>
+    <button onclick="openTour(0)" data-tip="Start the interactive spotlight tour — dims the page, cuts out a clear window around each exact feature, and switches tabs automatically for Easy or Advanced mode.">? Guide</button>
     <span class="pill" data-tip="Whether your llama-server / bel-server router backend is currently running."><span class="dot" id="dot-svc"></span><span id="txt-svc">Router: ...</span></span>
     <span class="pill" data-tip="Which GGUF model is currently loaded into GPU VRAM right now."><span class="dot" id="dot-model"></span><span id="txt-model">Idle</span></span>
     <span class="pill adv-only" id="pill-env" data-tip="Process manager mode (systemd or direct subprocess) and active CUDA_VISIBLE_DEVICES GPU order.">Mode: ...</span>
@@ -1395,7 +1396,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="warn-banner" id="hw-warn" style="display:none"></div>
+<div id="hw-top-zone"><div class="warn-banner" id="hw-warn" style="display:none"></div>
 
 <section class="gpu-grid" id="gpu-grid">
   <div class="card" id="ctrl-card" data-tip="Quick actions to start, restart, stop, or undo your last configuration change.">
@@ -1408,7 +1409,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="hint adv-only" id="active-bin" style="margin-top:8px">Binary: ...</div>
   </div>
-</section>
+</section></div><!-- /hw-top-zone -->
 
 <section class="wrap mon-wrap" id="mon-section">
   <div class="card">
@@ -1439,7 +1440,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="main">
   <div class="card">
     <h2>1. Choose Model &amp; Context <span class="qtip" data-tip="Select a configured model from config.local.json or choose 'Custom GGUF Path' to paste any model file path on disk.">?</span></h2>
-    <div class="field"><select id="c-model" data-tip="The GGUF model to load. Split models should point to the 00001-of-0000X.gguf shard."></select></div>
+    <div id="model-zone"><div class="field"><select id="c-model" data-tip="The GGUF model to load. Split models should point to the 00001-of-0000X.gguf shard."></select></div>
     <div id="custom-wrap" style="display:none">
       <div class="field"><label>Model ID <span class="qtip" data-tip="Friendly name shown in Open WebUI / Cline / OpenCode.">?</span></label><input type="text" id="c-custom-id" value="custom-moe"/></div>
       <div class="field"><label>GGUF Path <span class="qtip" data-tip="Full path to the .gguf file (first shard if split).">?</span></label><input type="text" id="c-custom-model" placeholder="/path/to/model-00001-of-00002.gguf"/></div>
@@ -1459,6 +1460,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
+    </div><!-- /model-zone -->
     <div class="easy-only">
       <h2 style="margin-top:12px">2. Pick a One-Click Mode <span class="qtip" data-tip="Presets automatically pick the best KV cache slot count, memory sharing, vision placement, and speedup flags for how you use the AI.">?</span></h2>
       <div class="preset-grid">
@@ -1474,7 +1476,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="adv-only">
+    <div class="adv-only" id="adv-knobs">
       <h2 style="margin-top:12px">2. Engine, Vision &amp; Multi-Slot KV <span class="qtip" data-tip="Fine-grained backend controls. Leave defaults if unsure — the self-healing loader automatically adjusts tight VRAM values.">?</span></h2>
       <div class="row">
         <div><label>Engine <span class="qtip" data-tip="Betelgeuse (bel-server) unlocks MoE VRAM caching, host-RAM KV, Direct I/O pinning, and Layer-Major prefill. Stock llama-server works for standard models.">?</span></label><select id="c-engine"><option value="betelgeuse">Auto — Betelgeuse (bel-server)</option><option value="stock">Fallback — Stock llama-server</option></select></div>
@@ -1522,7 +1524,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="display:flex;gap:6px"><button class="primary" onclick="startWizard(true)">▶ Resume Where I Left Off</button><button onclick="document.getElementById('wiz-resume-bar').style.display='none'">Start Fresh</button></div>
     </div>
 
-    <div class="card" style="margin-bottom:12px">
+    <div class="card" id="wiz-card-hw" style="margin-bottom:12px">
       <div class="flex-between">
         <h2 style="margin:0">1. Pre-Flight Hardware, Storage &amp; Toolchain Doctor <span class="qtip" data-tip="Checks GPUs, VRAM, RAM, drive type (NVMe vs HDD), free disk space, and CUDA build tools before downloading anything.">?</span></h2>
         <div style="display:flex;gap:6px">
@@ -1534,7 +1536,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div id="wiz-warns" class="warn-banner" style="margin:8px 0 0;display:none"></div>
     </div>
 
-    <div class="card" style="margin-bottom:12px">
+    <div class="card" id="wiz-card-models" style="margin-bottom:12px">
       <h2>2. Choose Models (Censored / Uncensored / Both / Custom) &amp; Engine <span class="qtip" data-tip="Pick which models to download & benchmark up front. Already-downloaded GGUFs are verified and skipped automatically.">?</span></h2>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
         <button onclick="pickCat('uncensored')" data-tip="Select recommended uncensored models that fit your hardware.">Uncensored</button>
@@ -1581,7 +1583,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="tab-pane" id="pane-res">
   <div class="wrap" style="padding-bottom:24px;max-width:1200px;margin:0 auto">
-    <div class="card">
+    <div class="card" id="res-card">
       <div class="flex-between" style="margin-bottom:10px">
         <h2 style="margin:0">Measured Benchmark Breakdown <span class="qtip" data-tip="Easy Mode shows simple traffic-light cards; switch to Advanced Mode in the header for the full sortable matrix and CSV/JSON export.">?</span></h2>
         <div style="display:flex;gap:6px">
@@ -1608,17 +1610,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <!-- Floating Tooltip -->
 <div id="tip-float"></div>
 
-<!-- Interactive 5-Step Tutorial Modal -->
-<div class="modal-bg" id="tour-bg" onclick="if(event.target===this)closeTour()">
-  <div class="modal">
-    <div class="flex-between"><span style="font-size:12px;color:var(--a);font-weight:700" id="tour-step-lbl">STEP 1 OF 5</span><button onclick="closeTour()">✕</button></div>
-    <h3 id="tour-title"></h3>
-    <p id="tour-body" style="color:#d2daed;line-height:1.55;margin:8px 0"></p>
-    <div class="step-dots" id="tour-dots"></div>
-    <div class="flex-between" style="margin-top:14px">
-      <button onclick="tourMove(-1)" id="tour-prev">← Back</button>
-      <button class="primary" onclick="tourMove(1)" id="tour-next">Next →</button>
-    </div>
+<!-- Interactive Cross-Tab Spotlight Tour -->
+<div id="tour-shield" onclick="closeTour(false)"></div>
+<div id="tour-spot"></div>
+<div id="tour-card">
+  <div class="flex-between">
+    <div><span style="font-size:11.5px;color:var(--a);font-weight:700" id="tour-step-lbl"></span><span class="tour-tab-tag" id="tour-tab-tag"></span></div>
+    <button onclick="closeTour(false)" style="padding:3px 8px" title="Close tour (Esc)">✕</button>
+  </div>
+  <h3 id="tour-title" style="margin-top:8px"></h3>
+  <p id="tour-body" style="color:#d2daed;font-size:13px;line-height:1.5;margin:6px 0 0"></p>
+  <div class="step-dots" id="tour-dots"></div>
+  <div class="flex-between">
+    <button onclick="tourMove(-1)" id="tour-prev">← Back</button>
+    <button onclick="switchTourMode()" id="tour-mode-hint" style="font-size:11px;color:#9bc0ff;background:transparent;border-color:#2e416b"></button>
+    <button class="primary" onclick="tourMove(1)" id="tour-next">Next →</button>
   </div>
 </div>
 
@@ -1632,26 +1638,137 @@ const api = async (p, o={}) => {
 };
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
-const TOUR = [
-  { t: "1. Automatic Hardware Detection", b: "At the top, you'll see every GPU detected on your computer (works with 1, 2, 3, 4, 6+ GPUs), plus free RAM & swap. This tool automatically puts your fastest/largest GPU first and picks safe starting memory splits for your exact machine." },
-  { t: "2. Pick a Model & One-Click Mode", b: "Choose a model from your config (or pick 'Custom GGUF Path...' to paste any .gguf file). Then choose a memory window (128K–256K is great for coding) and pick 'Fast Single-App', 'Two Apps Hot (Shared KV)', or 'Deep Research (512K)'." },
-  { t: "3. Click Auto-Configure & Start", b: "The control panel measures your live free VRAM (accounting for open browsers/games/IDEs), launches the model, and if it hits an OOM or buffer error, automatically retries up to 8 times adjusting split, prefill batch, CPU offload, cache, and vision — then saves the working setup." },
-  { t: "4. Connect Your AI Apps to the Tap Proxy", b: "Point Open WebUI, OpenCode, Cline, or OpenSky to the Tap Proxy URL (http://127.0.0.1:18088/v1 — plain http://, blank API key). It passes traffic through with zero delay and unlocks the Live Thinking & Screenshot Monitor above." },
-  { t: "5. Watch Thoughts Live & Explore Advanced Mode", b: "Even if an app sends non-streaming requests, the monitor streams every thinking token, reply, screenshot, and tool call live into one clean resizable window (use S/M/L or ⛶ Expand). Switch to 'Advanced' anytime to inspect every flag and log — hover any '?' icon for a plain-English tip!" },
+const TOUR_EASY = [
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Your Hardware & Server Controls', b: 'Every detected GPU appears here automatically (works with 1, 2, 3, 4, 6+ GPUs), plus Start / Restart / Stop. If your NVIDIA driver was just updated, an amber banner appears right inside this window explaining why telemetry is paused until reboot.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#model-zone', t: '1. Pick Your Model & Memory Window', b: 'Choose any model from your config (or "Custom GGUF Path..." to paste a file path). Then pick how much chat/code memory to give it — 128K or 256K is ideal for coding and long conversations.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.preset-grid', t: '2. Choose a One-Click Mode', b: 'Fast Single-App gives maximum speed for one app at a time. Two Apps Hot (Shared KV) keeps 2 independent caches warm so e.g. OpenCode and a vision agent switch instantly. Deep Research jumps to 512K context.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#btn-apply', t: '3. Auto-Configure & Start', b: 'This checks your live free VRAM (accounting for open browsers/IDEs), launches the model, and if VRAM runs short it automatically retries up to 8 times — adjusting split, prefill batch, offload, cache, and vision until it passes a live sanity test.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.endpoint-box', t: '4. Connect Your AI Apps Here', b: 'Paste this Tap Proxy URL (plain http://, blank API key) into Open WebUI, OpenCode, Cline, or OpenSky. Traffic passes straight through with zero delay and unlocks live thought & screenshot monitoring.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: '5. Live Thinking & Screenshot Monitor', b: 'One clean window shows every screenshot, live thinking token (even for stream:false apps!), reply, and tool call. Use S/M/L or ⛶ Expand, drag the pane corner to resize, or click Pause Capture for privacy.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: '6. Pre-Flight Doctor (NVMe, RAM & Tools)', b: 'We switched to the Setup Wizard tab! This panel checks your GPUs, RAM, free disk space, whether your drive is NVMe/SSD/HDD, and CUDA build tools — and can enable 1-click Auto-Start on Login.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: '7. One-Click Download, Build & Tune', b: 'Pick Uncensored, Standard (Stock), Both, or a Custom URL. It shows an honest storage & time estimate first, resumes interrupted downloads safely, builds our patched bel-server or llama.cpp, and saves checkpoints after every step.' },
+  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: '8. Quick Speed Cards', b: 'We switched to Benchmark Results! After tuning, every model gets a simple card showing Reading speed, Typing speed, Vision time, Swap safety, and a 1-click "Use This Model" button.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Easy vs. Advanced Mode', b: 'Click "Advanced" anytime to unlock every low-level flag, full plan preview, raw logs, CSV/JSON exports, and the Advanced walkthrough.' },
 ];
 
-function openTour(i){ tourIdx = i||0; renderTour(); document.getElementById('tour-bg').classList.add('open'); }
-function closeTour(){ document.getElementById('tour-bg').classList.remove('open'); dismissWelcome(); }
-function tourMove(d){ if(tourIdx+d >= TOUR.length){ closeTour(); return; } tourIdx = Math.max(0, tourIdx+d); renderTour(); }
+const TOUR_ADV = [
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Dynamic N-GPU Telemetry & Rollback', b: 'Scales automatically from 0 to 8+ GPUs, showing live VRAM, temp, PCIe link speed, and utilization. The Rollback button restores your last verified models.ini and service unit in one click.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Single-Window Tap Proxy & Multi-Slot Pill', b: 'The slot pill polls each child server slot directly (S0, S1, ...) showing live tokens & PROC/IDLE state. The tap proxy (:18088) enforces an inference-only allowlist and upgrades stream:false clients to live SSE.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#adv-knobs', t: 'Engine, Vision Auto-Placement & Multi-Slot KV', b: 'Choose Betelgeuse vs stock llama.cpp, auto/pinned GPU vision device, --parallel 1–8 slots, --kv-unified (with automatic --no-cache-idle-slots so idle apps never wipe!), BEL_LAYER_MAJOR=1, MoE VRAM cache, and probabilistic MTP.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#plan-box', t: 'Live Automated Plan Preview', b: 'Displays the exact flags, CUDA_VISIBLE_DEVICES ordering, entropy-guided -ot expression, KV types, tensor-split, and safe compaction threshold that will be written to disk.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#log-box', t: 'Auto-Tune Decisions & Raw Router Logs', b: 'Toggle between the 8-attempt self-healing tuner trace (every OOM shift, pub trim, ncmoe bump, and sanity check) and raw backend logs.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: 'Pre-Flight Doctor & Crash Recovery', b: 'Checks compute_cap (e.g. sm_86;120), NVMe vs HDD rotational flag, free disk + 15 GiB buffer, cmake/nvcc/g++, and detects interrupted wizard_state.json runs for instant Resume.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: 'Patched Engine Builder & Batch Sweeper', b: 'Clones & compiles thewittyrobin/Betelgeuse (workbench-tuned), upstream Betelgeuse, or stock llama.cpp natively for your exact GPUs, then runs moe_sweeper.py --resume with thermal (85°C) and swap watchdogs.' },
+  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: 'Extensive Matrix & CSV/JSON Export', b: 'Inspect every (model × context tier) result with prefill t/s, decode t/s, deep-context decode, vision ms, VmSwap, free VRAM, KV format, ncmoe, load-mode, and MTP state — exportable to CSV or JSON.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Switch Back to Easy Mode Anytime', b: 'Flip back to Easy Mode whenever you just want the clean 3-step view and simple speed cards.' },
+];
+
+let tourActive = false, tourStartTab = 'ctrl';
+function currentTourSteps(){ return document.body.classList.contains('mode-adv') ? TOUR_ADV : TOUR_EASY; }
+function getActiveTab(){
+  for(const t of ['ctrl','wiz','res']){
+    if(document.getElementById('pane-'+t).classList.contains('active')) return t;
+  }
+  return 'ctrl';
+}
+
+function openTour(i){
+  tourStartTab = getActiveTab();
+  tourActive = true;
+  tourIdx = i || 0;
+  document.getElementById('tour-shield').style.display = 'block';
+  document.getElementById('tour-spot').style.display = 'block';
+  document.getElementById('tour-card').style.display = 'block';
+  renderTour();
+}
+function closeTour(restoreTab){
+  tourActive = false;
+  document.getElementById('tour-shield').style.display = 'none';
+  document.getElementById('tour-spot').style.display = 'none';
+  document.getElementById('tour-card').style.display = 'none';
+  dismissWelcome();
+  if(restoreTab) showTab(tourStartTab);
+}
+function switchTourMode(){
+  const toAdv = !document.body.classList.contains('mode-adv');
+  setMode(toAdv ? 'adv' : 'easy');
+  tourIdx = 0;
+  renderTour();
+}
+function tourMove(d){
+  const steps = currentTourSteps();
+  if(tourIdx + d >= steps.length){ closeTour(true); return; }
+  tourIdx = Math.max(0, tourIdx + d);
+  renderTour();
+}
+function positionTourBox(){
+  if(!tourActive) return;
+  const steps = currentTourSteps();
+  const s = steps[tourIdx] || steps[0];
+  let el = document.querySelector(s.sel);
+  if(!el || el.offsetParent === null){
+    el = document.querySelector('#pane-' + s.tab + ' .card') || document.querySelector('header');
+  }
+  const r = el.getBoundingClientRect();
+  const pad = 7;
+  const sl = Math.max(6, r.left - pad);
+  const st = Math.max(6, r.top - pad);
+  const sw = Math.min(window.innerWidth - 12, Math.max(40, r.width + pad * 2));
+  const sh = Math.min(window.innerHeight - 16, Math.max(40, r.height + pad * 2));
+  const spot = document.getElementById('tour-spot');
+  spot.style.left = sl + 'px'; spot.style.top = st + 'px';
+  spot.style.width = sw + 'px'; spot.style.height = sh + 'px';
+
+  const card = document.getElementById('tour-card');
+  const cw = Math.min(410, window.innerWidth - 24);
+  const ch = card.offsetHeight || 200;
+  let cx = Math.min(window.innerWidth - cw - 12, Math.max(12, sl));
+  let cy;
+  if(st + sh + 14 + ch <= window.innerHeight - 10){
+    cy = st + sh + 14;
+  } else if(st - 14 - ch >= 10){
+    cy = st - 14 - ch;
+  } else {
+    cy = Math.max(12, Math.min(window.innerHeight - ch - 12, window.innerHeight - ch - 18));
+  }
+  card.style.left = cx + 'px';
+  card.style.top = cy + 'px';
+}
 function renderTour(){
-  const s = TOUR[tourIdx];
-  document.getElementById('tour-step-lbl').textContent = `STEP ${tourIdx+1} OF ${TOUR.length}`;
+  const steps = currentTourSteps();
+  if(tourIdx >= steps.length) tourIdx = steps.length - 1;
+  const s = steps[tourIdx];
+  const isAdv = document.body.classList.contains('mode-adv');
+
+  if(s.tab && getActiveTab() !== s.tab){
+    showTab(s.tab);
+  }
+  document.getElementById('tour-step-lbl').textContent = `STEP ${tourIdx+1} OF ${steps.length}`;
+  document.getElementById('tour-tab-tag').textContent = s.tabName;
   document.getElementById('tour-title').textContent = s.t;
   document.getElementById('tour-body').textContent = s.b;
-  document.getElementById('tour-dots').innerHTML = TOUR.map((_,i)=>`<span class="${i<=tourIdx?'on':''}"></span>`).join('');
+  document.getElementById('tour-dots').innerHTML = steps.map((_,i)=>`<span class="${i<=tourIdx?'on':''}"></span>`).join('');
   document.getElementById('tour-prev').disabled = tourIdx === 0;
-  document.getElementById('tour-next').textContent = tourIdx === TOUR.length-1 ? 'Finish ✓' : 'Next →';
+  document.getElementById('tour-next').textContent = tourIdx === steps.length - 1 ? 'Finish ✓' : 'Next →';
+  document.getElementById('tour-mode-hint').textContent = isAdv ? 'Easy Tour' : 'Advanced Tour';
+
+  setTimeout(() => {
+    if(!tourActive) return;
+    let el = document.querySelector(s.sel);
+    if(el && el.offsetParent !== null){
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setTimeout(positionTourBox, 120);
+    setTimeout(positionTourBox, 380);
+  }, 60);
 }
+window.addEventListener('resize', positionTourBox);
+window.addEventListener('scroll', positionTourBox, true);
+document.addEventListener('keydown', e => {
+  if(!tourActive) return;
+  if(e.key === 'ArrowRight') tourMove(1);
+  else if(e.key === 'ArrowLeft') tourMove(-1);
+});
 function dismissWelcome(){ document.getElementById('welcome-banner').style.display='none'; try{localStorage.setItem('wb_welcomed','1');}catch(e){} }
 try{ if(localStorage.getItem('wb_welcomed')==='1') document.getElementById('welcome-banner').style.display='none'; }catch(e){}
 
@@ -1703,7 +1820,7 @@ document.addEventListener('mouseout', e => { if(!e.relatedTarget || !e.relatedTa
 
 function setPaneSize(h){ document.documentElement.style.setProperty('--pane-h',h); try{localStorage.setItem('wb_pane_h',h);}catch(e){} document.querySelectorAll('.sz-btn').forEach(b=>b.classList.toggle('active',b.dataset.sz===h)); document.querySelectorAll('#single-view .trace-pane[data-main="1"]').forEach(el=>el.style.height=''); }
 function toggleExpand(f){ const s=document.getElementById('mon-section'), b=document.getElementById('btn-expand'); const ex=typeof f==='boolean'?f:!s.classList.contains('expanded'); s.classList.toggle('expanded',ex); b.textContent=ex?'🗗 Contract':'⛶ Expand'; document.body.style.overflow=ex?'hidden':''; }
-document.addEventListener('keydown', e => { if(e.key==='Escape'){ closeTour(); if(document.getElementById('mon-section').classList.contains('expanded')) toggleExpand(false); } });
+document.addEventListener('keydown', e => { if(e.key==='Escape'){ closeTour(false); if(document.getElementById('mon-section').classList.contains('expanded')) toggleExpand(false); } });
 try{ const sh=localStorage.getItem('wb_pane_h'); if(sh) setPaneSize(sh); }catch(e){}
 function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); const b=document.getElementById('btn-copy'); b.textContent='Copied ✓'; setTimeout(()=>b.textContent='Copy URL',1500); }
 async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
