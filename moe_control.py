@@ -325,6 +325,78 @@ def get_router_events(n=120):
     return [ln for ln in raw.splitlines() if any(k in ln for k in keep)][-50:]
 
 
+
+
+def parse_live_speeds(n=260):
+    """Parse real-time prefill, decode (tg_3s), per-slot, and MTP metrics from router logs."""
+    raw = ROUTER.tail_logs(n=n)
+    pp_hist = []
+    tg_hist = []
+    slot_speeds = {}
+    last_pp = None
+    last_pp_prog = 0.0
+    last_pp_toks = 0
+    last_tg = None
+    last_mtp = None
+    last_phase = "idle"
+
+    re_pp_live = re.compile(r"id\s+(\d+).*?prompt processing,\s*n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([\d.]+).*?/\s*([\d.]+)\s*tokens per second")
+    re_pp_done = re.compile(r"id\s+(\d+).*?prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?,\s*([\d.]+)\s*tokens per second")
+    re_tg_live = re.compile(r"id\s+(\d+).*?n_gen\s*=\s*(\d+),\s*tg\s*=\s*([\d.]+)\s*t/s,\s*tg_3s\s*=\s*([\d.]+)\s*t/s")
+    re_tg_done = re.compile(r"id\s+(\d+).*?eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?,\s*([\d.]+)\s*tokens per second")
+    re_mtp     = re.compile(r"draft acceptance\s*=\s*([\d.]+)\s*\(\s*(\d+)\s*accepted\s*/\s*(\d+)\s*generated\),\s*mean len\s*=\s*([\d.]+)")
+
+    for ln in raw.splitlines():
+        m = re_pp_live.search(ln)
+        if m:
+            sid, nt, prog, tps = int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))
+            last_pp, last_pp_prog, last_pp_toks, last_phase = tps, prog, nt, "prefill"
+            slot_speeds[f"S{sid}"] = {"mode": "pp", "tps": round(tps, 1), "toks": nt, "prog": round(prog * 100)}
+            continue
+        m = re_pp_done.search(ln)
+        if m:
+            sid, ms, nt, tps = int(m.group(1)), float(m.group(2)), int(m.group(3)), float(m.group(4))
+            if nt >= 16:
+                pp_hist.append({"slot": f"S{sid}", "toks": nt, "tps": round(tps, 1), "ms": round(ms, 0)})
+            last_pp, last_pp_prog, last_pp_toks = tps, 1.0, nt
+            continue
+        m = re_tg_live.search(ln)
+        if m:
+            sid, ng, tg_avg, tg_3s = int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))
+            last_tg, last_phase = tg_3s, "decode"
+            tg_hist.append({"slot": f"S{sid}", "tps": round(tg_3s, 1), "avg": round(tg_avg, 1), "n": ng})
+            slot_speeds[f"S{sid}"] = {"mode": "tg", "tps": round(tg_3s, 1), "toks": ng}
+            continue
+        m = re_tg_done.search(ln)
+        if m:
+            sid, ms, nt, tps = int(m.group(1)), float(m.group(2)), int(m.group(3)), float(m.group(4))
+            last_tg = tps
+            if nt >= 4:
+                tg_hist.append({"slot": f"S{sid}", "tps": round(tps, 1), "avg": round(tps, 1), "n": nt})
+            slot_speeds[f"S{sid}"] = {"mode": "idle", "tps": round(tps, 1), "toks": nt}
+            continue
+        m = re_mtp.search(ln)
+        if m:
+            last_mtp = {
+                "pct": round(float(m.group(1)) * 100.0, 1),
+                "accepted": int(m.group(2)),
+                "generated": int(m.group(3)),
+                "mean_len": round(float(m.group(4)), 2),
+            }
+
+    return {
+        "phase": last_phase,
+        "pp_tps": round(last_pp, 1) if last_pp is not None else 0.0,
+        "pp_prog": round(last_pp_prog * 100.0, 1),
+        "pp_toks": last_pp_toks,
+        "tg_tps": round(last_tg, 1) if last_tg is not None else 0.0,
+        "mtp": last_mtp,
+        "pp_hist": pp_hist[-14:],
+        "tg_hist": tg_hist[-40:],
+        "slot_speeds": slot_speeds,
+    }
+
+
 def resolve_plan(req, live_gpus=None):
     gpus = live_gpus if live_gpus is not None else hw.detect_gpus()
     topos = hw.recommend_topologies(gpus)
@@ -1409,8 +1481,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   /* Custom informational tooltips (hover or click/focus) */
   [data-tip]{position:relative}
   .qtip{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:#263047;color:#9eb6e8;font-size:10px;font-weight:800;cursor:help;border:1px solid #3c4d73;flex-shrink:0}
-  #tip-float{position:fixed;z-index:10050;max-width:300px;padding:9px 11px;border-radius:8px;background:#0a0d14;border:1px solid #4864a3;color:#e6ecfb;font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,.6);pointer-events:none;opacity:0;transition:opacity .12s}
-  #tip-float.show{opacity:1}
+  #tip-float{position:fixed;z-index:10060;max-width:310px;padding:9px 11px;border-radius:8px;background:#0a0d14;border:1px solid #4f7cff;color:#eef3ff;font-size:12px;line-height:1.45;box-shadow:0 10px 28px rgba(0,0,0,.72);pointer-events:none;opacity:0;visibility:hidden;transition:opacity .1s}
+  #tip-float.show{opacity:1;visibility:visible}
 
     .bchart-wrap{background:#0b101b;border:1px solid var(--b);border-radius:10px;padding:10px;margin-bottom:12px}
   .bchart-svg-box{position:relative;width:100%;height:clamp(280px,42vh,440px);background:#080c14;border:1px solid #1c273d;border-radius:8px;overflow:hidden}
@@ -1419,6 +1491,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .bchart-sel{margin-top:8px;padding:8px 11px;border-radius:8px;background:#101728;border:1px solid #2b3c60;display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px}
   .bchart-sel.show{display:flex}
 
+
+
+  /* Live Speed Visualizer */
+  .spd-card{background:#0b101b;border:1px solid #222e46;border-radius:10px;padding:11px 13px;margin:8px 0 4px}
+  .spd-easy-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px} @media(max-width:720px){.spd-easy-grid{grid-template-columns:1fr}}
+  .spd-row-head{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;margin-bottom:4px;gap:8px}
+  .spd-track{width:100%;height:11px;background:#070a11;border:1px solid #1e283d;border-radius:999px;overflow:hidden}
+  .spd-fill{height:100%;border-radius:999px;transition:width .35s ease,background .3s ease}
+  .spd-adv-grid{display:grid;grid-template-columns:1.35fr 1fr;gap:12px;margin-top:10px} @media(max-width:860px){.spd-adv-grid{grid-template-columns:1fr}}
+  .spd-gbox{background:#070a11;border:1px solid #1c273d;border-radius:8px;padding:8px}
+  .spd-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:700;font-family:ui-monospace,monospace}
 
   /* 3D Cover-Flow / Rolodex Screenshot Carousel */
   .rolo-shell{margin-top:8px;background:#070a11;border:1px solid #222e46;border-radius:9px;padding:8px 10px}
@@ -1510,6 +1593,56 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
+      </div>
+    </div>
+    <div class="spd-card" id="spd-card">
+      <div class="flex-between" style="margin-bottom:7px">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+          <strong style="font-size:11.5px;text-transform:uppercase;letter-spacing:.6px;color:var(--m)">Live Speeds</strong>
+          <span class="qtip" data-tip="Live speed gauges parsed directly from bel-server / llama-server timing logs. Easy Mode shows Reading & Typing bars; Advanced Mode adds rolling SVG line/bar graphs, per-slot speeds, and MTP acceptance.">?</span>
+          <span class="hint" id="spd-summary" style="margin:0">Waiting for timing data...</span>
+        </div>
+        <div id="spd-slots" style="display:flex;gap:5px;flex-wrap:wrap"></div>
+      </div>
+      <div class="spd-easy-grid">
+        <div data-tip="Reading (Prefill) speed: how fast the AI absorbs your prompt, files, and screenshots before replying. 1,000+ t/s is blazing fast (huge files take only seconds).">
+          <div class="spd-row-head">
+            <span><strong style="color:#22d3ee">Reading (Prefill)</strong> <span class="spd-tag" id="spd-pp-tag">—</span></span>
+            <span class="mono" id="spd-pp-val" style="color:#67e8f9;font-weight:700">0 t/s</span>
+          </div>
+          <div class="spd-track"><div class="spd-fill" id="spd-pp-bar" style="width:0%;background:linear-gradient(90deg,#0284c7,#22d3ee)"></div></div>
+          <div class="hint" id="spd-pp-note" style="margin-top:3px">Scales to 1,800 t/s · ready</div>
+        </div>
+        <div data-tip="Typing (Decode) speed: how fast the AI writes its thoughts & reply. Humans read ~4 words/s (~5–6 t/s); 40+ t/s feels instantaneous.">
+          <div class="spd-row-head">
+            <span><strong style="color:#10b981">Typing (Decode)</strong> <span class="spd-tag" id="spd-tg-tag">—</span></span>
+            <span class="mono" id="spd-tg-val" style="color:#6ee7b7;font-weight:700">0 t/s</span>
+          </div>
+          <div class="spd-track"><div class="spd-fill" id="spd-tg-bar" style="width:0%;background:linear-gradient(90deg,#059669,#34d399)"></div></div>
+          <div class="hint" id="spd-tg-note" style="margin-top:3px">Scales to 100 t/s · ready</div>
+        </div>
+      </div>
+      <div class="adv-only">
+        <div class="spd-adv-grid">
+          <div class="spd-gbox" data-tip="Rolling line graph of recent Typing (Decode) speed samples (tg_3s, tokens/sec). Dashed line marks the 40 t/s fast-interactive benchmark.">
+            <div class="flex-between" style="font-size:10.5px;color:var(--m);margin-bottom:4px">
+              <span>DECODE SPEED HISTORY (tg_3s, last 40 samples)</span>
+              <span class="mono" id="spd-tg-stats">avg — · peak —</span>
+            </div>
+            <svg id="spd-tg-svg" width="100%" height="92" viewBox="0 0 420 92" preserveAspectRatio="none"></svg>
+          </div>
+          <div class="spd-gbox" data-tip="Bar chart of recent Reading (Prefill) bursts (tokens/sec). Hover individual bars for exact token count and duration.">
+            <div class="flex-between" style="font-size:10.5px;color:var(--m);margin-bottom:4px">
+              <span>PREFILL BURSTS (t/s)</span>
+              <span class="mono" id="spd-pp-stats">last 14 bursts</span>
+            </div>
+            <svg id="spd-pp-svg" width="100%" height="92" viewBox="0 0 320 92" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+        <div id="spd-mtp-row" class="flex-between" style="margin-top:8px;font-size:11.5px;gap:10px;display:none" data-tip="Multi-Token Prediction (MTP) draft acceptance rate: higher % means more drafted tokens were accepted per GPU step (bigger decode speedup).">
+          <span style="white-space:nowrap;color:#c4b5fd;font-weight:600">MTP Speculative Acceptance: <span class="mono" id="spd-mtp-val">—</span></span>
+          <div class="spd-track" style="flex:1;height:8px"><div class="spd-fill" id="spd-mtp-bar" style="width:0%;background:linear-gradient(90deg,#7c3aed,#c4b5fd)"></div></div>
+        </div>
       </div>
     </div>
     <div class="app-ctx-strip" id="app-ctx-strip"></div>
@@ -1926,21 +2059,43 @@ function selectCtx(c){
   document.querySelectorAll('.ctx-btn').forEach(x=>x.classList.toggle('active', Number(x.dataset.ctx)===c));
 }
 
-// Floating tooltip positioning (viewport-safe!)
+// Floating tooltip positioning (viewport-safe, immune to background pane auto-scroll!)
 const tipEl = document.getElementById('tip-float');
-document.addEventListener('mouseover', e => {
-  const host = e.target.closest('[data-tip]');
-  if(!host || !host.dataset.tip){ tipEl.classList.remove('show'); return; }
+let _tipHost = null;
+function _showTipFor(host){
+  if(!host || !host.dataset || !host.dataset.tip){ _hideTip(); return; }
+  _tipHost = host;
   tipEl.textContent = host.dataset.tip;
   tipEl.classList.add('show');
   const r = host.getBoundingClientRect();
-  let x = Math.min(window.innerWidth - 314, Math.max(10, r.left));
+  const tw = Math.min(310, tipEl.offsetWidth || 260);
+  const th = tipEl.offsetHeight || 64;
+  let x = Math.min(window.innerWidth - tw - 12, Math.max(10, r.left + Math.min(0, (r.width - tw)/2)));
+  if(r.width < 40) x = Math.min(window.innerWidth - tw - 12, Math.max(10, r.left - tw/2 + r.width/2));
   let y = r.bottom + 8;
-  if(y + 90 > window.innerHeight) y = Math.max(10, r.top - 86);
-  tipEl.style.left = x + 'px'; tipEl.style.top = y + 'px';
+  if(y + th + 10 > window.innerHeight) y = Math.max(10, r.top - th - 8);
+  tipEl.style.left = x + 'px';
+  tipEl.style.top = y + 'px';
+}
+function _hideTip(){ _tipHost = null; tipEl.classList.remove('show'); }
+document.addEventListener('pointerover', e => {
+  const host = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+  if(host) _showTipFor(host); else _hideTip();
 });
-document.addEventListener('mouseout', e => { if(!e.relatedTarget || !e.relatedTarget.closest || !e.relatedTarget.closest('[data-tip]')) tipEl.classList.remove('show'); });
-document.addEventListener('scroll', () => tipEl.classList.remove('show'), true);
+document.addEventListener('pointerout', e => {
+  const next = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('[data-tip]') : null;
+  if(!next) _hideTip();
+});
+document.addEventListener('focusin', e => {
+  const host = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+  if(host) _showTipFor(host);
+});
+document.addEventListener('focusout', _hideTip);
+window.addEventListener('scroll', _hideTip, { passive: true });
+document.addEventListener('scroll', e => {
+  // Only hide tooltip if the outer page scrolled, NOT when log/thinking panes auto-scroll!
+  if(e.target === document || e.target === document.documentElement || e.target === document.body) _hideTip();
+}, true);
 
 function setPaneSize(h){ document.documentElement.style.setProperty('--pane-h',h); try{localStorage.setItem('wb_pane_h',h);}catch(e){} document.querySelectorAll('.sz-btn').forEach(b=>b.classList.toggle('active',b.dataset.sz===h)); document.querySelectorAll('#single-view .trace-pane[data-main="1"]').forEach(el=>el.style.height=''); }
 function toggleExpand(f){ const s=document.getElementById('mon-section'), b=document.getElementById('btn-expand'); const ex=typeof f==='boolean'?f:!s.classList.contains('expanded'); s.classList.toggle('expanded',ex); b.textContent=ex?'🗗 Contract':'⛶ Expand'; document.body.style.overflow=ex?'hidden':''; }
@@ -2231,11 +2386,133 @@ async function poll(){
   }catch(e){}
 }
 
+
+function _rateSpeed(tps, kind){
+  if(!tps || tps <= 0) return ['—', '#1e293b', '#94a3b8'];
+  if(kind === 'pp'){
+    if(tps >= 1000) return ['Blazing', '#123828', '#34d399'];
+    if(tps >= 450)  return ['Fast',    '#112e3d', '#22d3ee'];
+    if(tps >= 180)  return ['Steady',  '#3b2f12', '#f5b942'];
+    return                 ['Slow',    '#42191d', '#fb7185'];
+  }
+  if(tps >= 50) return ['Blazing', '#123828', '#34d399'];
+  if(tps >= 30) return ['Fast',    '#112e3d', '#22d3ee'];
+  if(tps >= 15) return ['Steady',  '#3b2f12', '#f5b942'];
+  return               ['Slow',    '#42191d', '#fb7185'];
+}
+
+function renderLiveSpeeds(sp, slots){
+  if(!sp) return;
+  const pp = Number(sp.pp_tps || 0), tg = Number(sp.tg_tps || 0);
+  const [ppLbl, ppBg, ppFg] = _rateSpeed(pp, 'pp');
+  const [tgLbl, tgBg, tgFg] = _rateSpeed(tg, 'tg');
+  const ppTag = document.getElementById('spd-pp-tag'), tgTag = document.getElementById('spd-tg-tag');
+  if(ppTag){ ppTag.textContent = ppLbl; ppTag.style.background = ppBg; ppTag.style.color = ppFg; }
+  if(tgTag){ tgTag.textContent = tgLbl; tgTag.style.background = tgBg; tgTag.style.color = tgFg; }
+  document.getElementById('spd-pp-val').textContent = pp > 0 ? `${pp.toFixed(1)} t/s` : '—';
+  document.getElementById('spd-tg-val').textContent = tg > 0 ? `${tg.toFixed(1)} t/s` : '—';
+  document.getElementById('spd-pp-bar').style.width = `${Math.min(100, (pp / 1800) * 100).toFixed(1)}%`;
+  document.getElementById('spd-tg-bar').style.width = `${Math.min(100, (tg / 100) * 100).toFixed(1)}%`;
+  document.getElementById('spd-pp-note').textContent = pp > 0
+    ? (sp.pp_prog < 100 ? `Reading prompt: ${sp.pp_prog}% (${sp.pp_toks.toLocaleString()} tok)` : `Last burst: ${(sp.pp_toks||0).toLocaleString()} tok · ~${Math.round(pp * 0.75)} words/s`)
+    : 'No prompt timing yet';
+  document.getElementById('spd-tg-note').textContent = tg > 0
+    ? `≈ ${Math.round(tg * 0.75)} words/sec` + (tg >= 40 ? ' · smooth fast typing' : (tg >= 15 ? ' · comfortable reading pace' : ' · slower than ideal'))
+    : 'No decode timing yet';
+
+  const anyProc = (slots || []).some(s => s.is_processing);
+  const sum = document.getElementById('spd-summary');
+  if(sum){
+    if(anyProc && sp.phase === 'prefill') sum.textContent = `Reading incoming prompt/images (${sp.pp_prog}%)...`;
+    else if(anyProc) sum.textContent = `Actively generating at ${tg.toFixed(1)} t/s`;
+    else sum.textContent = tg > 0 ? `Idle · last run ${tg.toFixed(1)} t/s decode` : 'Idle · waiting for requests';
+  }
+
+  // Per-slot speed badges
+  const ss = document.getElementById('spd-slots');
+  if(ss){
+    const entries = Object.entries(sp.slot_speeds || {});
+    ss.innerHTML = entries.map(([sid, v]) => {
+      const col = v.mode === 'pp' ? '#22d3ee' : (v.mode === 'tg' ? '#10b981' : '#94a3b8');
+      const tip = `${sid} latest speed: ${v.tps} t/s (${v.mode === 'pp' ? 'reading prompt' : v.mode === 'tg' ? 'generating tokens' : 'idle / last run'})`;
+      return `<span class="spd-tag" data-tip="${esc(tip)}" style="background:#131b2c;border:1px solid #2b3854;color:${col}">${sid}: ${v.tps} t/s ${v.mode==='pp'?'(read)':v.mode==='tg'?'(gen)':''}</span>`;
+    }).join('');
+  }
+
+  // Advanced SVG: Decode rolling line graph
+  const tgSvg = document.getElementById('spd-tg-svg');
+  const tgh = sp.tg_hist || [];
+  if(tgSvg){
+    const W = 420, H = 92, p = {l: 30, r: 8, t: 10, b: 14};
+    if(tgh.length >= 2){
+      const vals = tgh.map(x => x.tps);
+      const vMax = Math.max(50, Math.ceil(Math.max(...vals) * 1.15 / 10) * 10);
+      const avg = (vals.reduce((a,b)=>a+b,0) / vals.length).toFixed(1);
+      const pk = Math.max(...vals).toFixed(1);
+      document.getElementById('spd-tg-stats').textContent = `avg ${avg} · peak ${pk} t/s`;
+      const mx = i => p.l + (i / (tgh.length - 1)) * (W - p.l - p.r);
+      const my = v => p.t + (1 - v / vMax) * (H - p.t - p.b);
+      const pts = tgh.map((x, i) => `${mx(i).toFixed(1)},${my(x.tps).toFixed(1)}`).join(' ');
+      const area = `${mx(0).toFixed(1)},${H-p.b} ${pts} ${mx(tgh.length-1).toFixed(1)},${H-p.b}`;
+      const y40 = my(40);
+      tgSvg.innerHTML =
+        `<defs><linearGradient id="tgG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#10b981" stop-opacity=".35"/><stop offset="100%" stop-color="#10b981" stop-opacity="0"/></linearGradient></defs>` +
+        `<line x1="${p.l}" y1="${y40.toFixed(1)}" x2="${W-p.r}" y2="${y40.toFixed(1)}" stroke="#34d399" stroke-dasharray="4 3" opacity=".45"/>` +
+        `<text x="${p.l-4}" y="${(y40+3).toFixed(1)}" text-anchor="end" fill="#34d399" font-size="8.5" font-family="monospace">40</text>` +
+        `<text x="${p.l-4}" y="${p.t+5}" text-anchor="end" fill="#94a3b8" font-size="8.5" font-family="monospace">${vMax}</text>` +
+        `<text x="${p.l-4}" y="${H-p.b}" text-anchor="end" fill="#94a3b8" font-size="8.5" font-family="monospace">0</text>` +
+        `<polygon points="${area}" fill="url(#tgG)"/>` +
+        `<polyline points="${pts}" fill="none" stroke="#34d399" stroke-width="2" stroke-linejoin="round"/>`;
+    } else {
+      tgSvg.innerHTML = `<text x="${W/2}" y="${H/2+3}" text-anchor="middle" fill="#64748b" font-size="11" font-family="monospace">Waiting for decode samples...</text>`;
+      document.getElementById('spd-tg-stats').textContent = 'avg — · peak —';
+    }
+  }
+
+  // Advanced SVG: Prefill bar chart
+  const ppSvg = document.getElementById('spd-pp-svg');
+  const pph = sp.pp_hist || [];
+  if(ppSvg){
+    const W = 320, H = 92, p = {l: 34, r: 8, t: 10, b: 14};
+    if(pph.length){
+      const vMax = Math.max(400, Math.ceil(Math.max(...pph.map(x=>x.tps)) * 1.15 / 100) * 100);
+      const pw = W - p.l - p.r, ph = H - p.t - p.b;
+      const bw = Math.max(6, Math.floor(pw / pph.length) - 4);
+      const bars = pph.map((x, i) => {
+        const bh = Math.max(3, (x.tps / vMax) * ph);
+        const bx = p.l + i * (pw / pph.length) + 2;
+        const by = p.t + ph - bh;
+        return `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" rx="2" fill="#22d3ee" opacity=".88"><title>${x.slot}: ${x.tps} t/s (${x.toks} tok in ${(x.ms/1000).toFixed(1)}s)</title></rect>`;
+      }).join('');
+      ppSvg.innerHTML =
+        `<text x="${p.l-4}" y="${p.t+5}" text-anchor="end" fill="#94a3b8" font-size="8.5" font-family="monospace">${vMax}</text>` +
+        `<text x="${p.l-4}" y="${H-p.b}" text-anchor="end" fill="#94a3b8" font-size="8.5" font-family="monospace">0</text>` +
+        bars;
+      document.getElementById('spd-pp-stats').textContent = `peak ${Math.max(...pph.map(x=>x.tps)).toFixed(0)} t/s`;
+    } else {
+      ppSvg.innerHTML = `<text x="${W/2}" y="${H/2+3}" text-anchor="middle" fill="#64748b" font-size="11" font-family="monospace">No prefill bursts yet</text>`;
+    }
+  }
+
+  // Advanced MTP bar
+  const mr = document.getElementById('spd-mtp-row');
+  if(mr){
+    if(sp.mtp){
+      mr.style.display = 'flex';
+      document.getElementById('spd-mtp-val').textContent = `${sp.mtp.pct}% (${sp.mtp.accepted}/${sp.mtp.generated} · mean ${sp.mtp.mean_len} tok/step)`;
+      document.getElementById('spd-mtp-bar').style.width = `${Math.min(100, sp.mtp.pct)}%`;
+    } else {
+      mr.style.display = 'none';
+    }
+  }
+}
+
 async function pollMonitor(){
   let busy = false;
   try{
     const m = await api('/api/traces');
     renderTraces(m);
+    renderLiveSpeeds(m.speeds, m.slots);
     const sp = document.getElementById('slot-pill'), slots = m.slots||[], ci = m.child||{};
     if(slots.length){
       const ap = slots.some(s=>s.is_processing); if(ap) busy = true;
@@ -2707,6 +2984,7 @@ class Handler(BaseHTTPRequestHandler):
             snap["child"] = ci
             snap["slots"] = get_child_slots(ci.get("port"))
             snap["events"] = get_router_events(100)
+            snap["speeds"] = parse_live_speeds(260)
             self._json(snap)
         elif u.path.startswith("/api/trace/img/"):
             item = TAP.get_image(u.path.rsplit("/", 1)[-1])
