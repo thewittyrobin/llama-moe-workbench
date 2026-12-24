@@ -321,7 +321,7 @@ def get_router_events(n=120):
     raw = ROUTER.tail_logs(n=n)
     keep = ("prompt processing", "prompt eval time", "eval time", "n_gen =", "draft acceptance",
             "Failed to read connection", "cancel task", "partial truncate", "select:", "release:",
-            "ERROR", " E ", " W ", "layer-major", "prefill phase")
+            "ERROR", " E ", " W ", "layer-major", "prefill_layer_major", "prefill phase")
     return [ln for ln in raw.splitlines() if any(k in ln for k in keep)][-50:]
 
 
@@ -347,8 +347,27 @@ def parse_live_speeds(n=260):
     re_tg_live = re.compile(r"id\s+(\d+).*?n_gen\s*=\s*(\d+),\s*tg\s*=\s*([\d.]+)\s*t/s,\s*tg_3s\s*=\s*([\d.]+)\s*t/s")
     re_tg_done = re.compile(r"id\s+(\d+).*?eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?,\s*([\d.]+)\s*tokens per second")
     re_mtp     = re.compile(r"draft acceptance\s*=\s*([\d.]+)\s*\(\s*(\d+)\s*accepted\s*/\s*(\d+)\s*generated\),\s*mean len\s*=\s*([\d.]+)")
+    re_lm_prog = re.compile(r"prefill_layer_major:\s*progress\s*([\d.]+)%\s*\((\d+)/(\d+)\s*tok\)\s*stage=(\S+)\s*layer=(\d+)/(\d+)\s*t=([\d.]+)s\s*\(([\d.]+)\s*t/s\)")
+    re_lm_done = re.compile(r"prefill_layer_major:\s*done\s*tokens=(\d+)\s*in\s*([\d.]+)\s*ms\s*\(([\d.]+)\s*t/s\)")
+    last_lm_stage = ""
 
     for ln in raw.splitlines():
+        m = re_lm_prog.search(ln)
+        if m:
+            pct, eff, tot_t, stg, li, ln_tot, el_s, tps = float(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(5)), int(m.group(6)), float(m.group(7)), float(m.group(8))
+            last_pp, last_pp_prog, last_pp_toks, last_phase = tps, pct / 100.0, eff, "prefill"
+            last_lm_stage = f"{stg} L{li}/{ln_tot}"
+            timeline.append({"kind": "pp", "slot": "LM", "tps": round(tps, 1), "avg": round(tps, 1), "toks": eff, "prog": round(pct, 1)})
+            slot_speeds["LM"] = {"mode": "pp", "tps": round(tps, 1), "toks": eff, "prog": round(pct), "stage": last_lm_stage}
+            continue
+        m = re_lm_done.search(ln)
+        if m:
+            nt, ms, tps = int(m.group(1)), float(m.group(2)), float(m.group(3))
+            last_pp, last_pp_prog, last_pp_toks, last_lm_stage = tps, 1.0, nt, ""
+            pp_hist.append({"slot": "LM", "toks": nt, "tps": round(tps, 1), "ms": round(ms, 0)})
+            timeline.append({"kind": "pp", "slot": "LM", "tps": round(tps, 1), "avg": round(tps, 1), "toks": nt, "prog": 100.0})
+            slot_speeds.pop("LM", None)
+            continue
         m = re_pp_live.search(ln)
         if m:
             sid, nt, prog, tps = int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))
@@ -410,6 +429,7 @@ def parse_live_speeds(n=260):
         "tg_hist": tg_hist[-40:],
         "timeline": timeline[-120:],
         "slot_speeds": slot_speeds,
+        "lm_stage": last_lm_stage,
     }
 
 
@@ -1586,6 +1606,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 
 
+
+  .live-hero{margin:10px 20px 0;padding:10px 15px;border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13.5px;border:1px solid #2d374e;background:#141a26;transition:all .2s ease}
+  .live-hero.is-live{background:linear-gradient(90deg,#0f3524 0%,#12282a 100%);border-color:#10b981;box-shadow:0 0 18px rgba(16,185,129,.22)}
+  .live-hero.is-loading{background:linear-gradient(90deg,#3b2b0d 0%,#262014 100%);border-color:#f59e0b;box-shadow:0 0 18px rgba(245,158,11,.22)}
+  .live-hero-dot{width:11px;height:11px;border-radius:50%;background:#64748b;flex-shrink:0}
+  .live-hero.is-live .live-hero-dot{background:#34d399;box-shadow:0 0 10px #34d399}
+  .live-hero.is-loading .live-hero-dot{background:#f5b942;box-shadow:0 0 10px #f5b942}
+  .live-badge{padding:3px 9px;border-radius:6px;font-family:ui-monospace,monospace;font-size:11px;font-weight:800;letter-spacing:.6px;background:#263042;color:#cbd5e1}
+  .live-hero.is-live .live-badge{background:#10b981;color:#05140e}
+  .live-hero.is-loading .live-badge{background:#f59e0b;color:#1a1204}
+  .cache-hit-pill{padding:2px 8px;border-radius:999px;font-family:ui-monospace,monospace;font-size:10.5px;font-weight:700;background:#102f28;color:#6ee7b7;border:1px solid #10b981}
+
   /* Live Speed Visualizer */
   .spd-card{background:#0b101b;border:1px solid #222e46;border-radius:10px;padding:11px 13px;margin:8px 0 4px}
   .spd-easy-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px} @media(max-width:720px){.spd-easy-grid{grid-template-columns:1fr}}
@@ -1648,6 +1680,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </nav>
 
 <div class="tab-pane active" id="pane-ctrl">
+
+<div class="live-hero" id="live-hero" data-tip="Live status of your local LLM server. Green = model is loaded in GPU VRAM and ready to answer immediately; Amber = currently loading; Gray = idle / unloaded.">
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+    <span class="live-hero-dot"></span>
+    <span class="live-badge" id="live-hero-badge">UNLOADED</span>
+    <strong id="live-hero-title" style="color:#fff;font-size:14px">Checking router status...</strong>
+    <span id="live-hero-sub" style="color:#cbd5e1;font-size:12px"></span>
+  </div>
+  <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+    <span class="cache-hit-pill" id="live-hero-cache" style="display:none" data-tip="Percentage of the latest turn's prompt served instantly from KV cache instead of re-reading from scratch."></span>
+    <button class="green" id="live-hero-load" onclick="showTab('ctrl');document.getElementById('btn-apply').scrollIntoView({behavior:'smooth',block:'center'})" style="display:none;padding:4px 10px;font-size:12px">Load a Model</button>
+  </div>
+</div>
 
 <div class="banner" id="welcome-banner">
   <div><strong>New here?</strong> You're in <strong>Easy Mode</strong> — pick a model &amp; preset below, click <strong>Auto-Configure &amp; Start</strong>, and this tool automatically tunes GPU splits, memory, and retries OOMs for you.</div>
@@ -2483,8 +2528,31 @@ async function poll(){
     document.getElementById('dot-svc').className = 'dot '+(act?'green':'red');
     document.getElementById('txt-svc').textContent = `Router: ${s.service}`;
     const ld = (s.models||[]).filter(m=>m.status==='loaded').map(m=>m.id);
-    document.getElementById('dot-model').className = 'dot '+(ld.length?'green':'');
-    document.getElementById('txt-model').textContent = ld.length?`Loaded: ${ld.join(', ')}`:'Idle';
+    const ldg = (s.models||[]).filter(m=>m.status==='loading').map(m=>m.id);
+    document.getElementById('dot-model').className = 'dot '+(ld.length?'green':(ldg.length?'amber':''));
+    document.getElementById('txt-model').textContent = ld.length?`LIVE: ${ld.join(', ')}`:(ldg.length?`Loading: ${ldg.join(', ')}`:'Unloaded');
+    const hero = document.getElementById('live-hero'), hb = document.getElementById('live-hero-badge'), ht = document.getElementById('live-hero-title'), hs = document.getElementById('live-hero-sub'), hbtn = document.getElementById('live-hero-load');
+    if(hero){
+      hero.classList.toggle('is-live', ld.length > 0);
+      hero.classList.toggle('is-loading', !ld.length && ldg.length > 0);
+      if(ld.length){
+        hb.textContent = 'LIVE';
+        ht.textContent = ld.join(', ');
+        const gsum = (s.gpus||[]).map(g=>`GPU${g.index} ${g.free_mib}M free`).join(' · ');
+        hs.textContent = `Ready in VRAM${gsum ? ' · ' + gsum : ''}`;
+        if(hbtn) hbtn.style.display = 'none';
+      } else if(ldg.length){
+        hb.textContent = 'LOADING';
+        ht.textContent = ldg.join(', ');
+        hs.textContent = 'Loading model weights & warming KV cache...';
+        if(hbtn) hbtn.style.display = 'none';
+      } else {
+        hb.textContent = 'IDLE';
+        ht.textContent = 'No model currently loaded';
+        hs.textContent = (s.service||'').startsWith('active') ? 'Router is running — pick a model below and click Auto-Configure & Start.' : 'Router is stopped — click Start or Auto-Configure & Start.';
+        if(hbtn) hbtn.style.display = 'inline-flex';
+      }
+    }
     document.getElementById('pill-env').textContent = `${s.service_info.mode} · CUDA=${s.service_info.cuda_visible_devices}`;
     if(s.mem) document.getElementById('pill-ram').textContent = `RAM Free: ${(s.mem.mem_avail_mb/1024).toFixed(1)}G · Swap: ${(s.mem.swap_used_mb/1024).toFixed(1)}G`;
     document.getElementById('active-bin').textContent = `Binary: ${s.service_info.binary || '(set in config.local.json)'}`;
@@ -2634,8 +2702,23 @@ function renderLiveSpeeds(sp, slots){
   document.getElementById('spd-tg-val').textContent = tg > 0 ? `${tg.toFixed(1)} t/s` : '—';
   document.getElementById('spd-pp-bar').style.width = `${Math.min(100, (pp / 1800) * 100).toFixed(1)}%`;
   document.getElementById('spd-tg-bar').style.width = `${Math.min(100, (tg / 100) * 100).toFixed(1)}%`;
+  const latestTr = (window._lastMon && (window._lastMon.traces||[])[0]) || null;
+  const lt = (latestTr && latestTr.timings) || {};
+  const cacheN = Number(lt.cache_n || 0), promptN = Number(lt.prompt_n || 0);
+  const cachePct = (cacheN + promptN) > 0 ? Math.round(1000 * cacheN / (cacheN + promptN)) / 10 : 0;
+  const hc = document.getElementById('live-hero-cache');
+  if(hc){
+    if(cacheN > 0){ hc.style.display='inline-flex'; hc.textContent = `⚡ ${cachePct}% cached (${_fmtTok(cacheN)} tok)`; }
+    else { hc.style.display='none'; }
+  }
+  if(ppTag && cacheN > 0 && cachePct >= 80 && sp.pp_prog >= 100){
+    ppTag.textContent = `${cachePct}% Cached`;
+    ppTag.style.background = '#103528';
+    ppTag.style.color = '#34d399';
+  }
+  const lmStg = sp.lm_stage ? ` · ${sp.lm_stage}` : '';
   document.getElementById('spd-pp-note').textContent = pp > 0
-    ? (sp.pp_prog < 100 ? `Reading prompt: ${sp.pp_prog}% (${sp.pp_toks.toLocaleString()} tok)` : `Last burst: ${(sp.pp_toks||0).toLocaleString()} tok · ~${Math.round(pp * 0.75)} words/s`)
+    ? (sp.pp_prog < 100 ? `Reading prompt: ${sp.pp_prog}% (${sp.pp_toks.toLocaleString()} tok)${lmStg}` : (cacheN > 0 ? `${cachePct}% KV cached (${cacheN.toLocaleString()} tok) · read ${promptN.toLocaleString()} new in ${((lt.prompt_ms||0)/1000).toFixed(1)}s` : `Last burst: ${(sp.pp_toks||0).toLocaleString()} tok · ~${Math.round(pp * 0.75)} words/s`))
     : 'No prompt timing yet';
   document.getElementById('spd-tg-note').textContent = tg > 0
     ? `≈ ${Math.round(tg * 0.75)} words/sec` + (tg >= 40 ? ' · smooth fast typing' : (tg >= 15 ? ' · comfortable reading pace' : ' · slower than ideal'))
@@ -2645,7 +2728,8 @@ function renderLiveSpeeds(sp, slots){
   const sum = document.getElementById('spd-summary');
   const anyPrefill = (slots || []).some(s => s.is_processing && (s.n_decoded || 0) === 0);
   if(sum){
-    if(anyPrefill && sp.pp_prog >= 100) sum.textContent = `⚡ Layer-Major Prefill running (stats update on completion)...`;
+    if(anyPrefill && sp.lm_stage) sum.textContent = `⚡ Layer-Major Prefill: ${sp.pp_prog}% (${sp.lm_stage}) @ ${pp.toFixed(0)} t/s`;
+    else if(anyPrefill && sp.pp_prog >= 100) sum.textContent = `⚡ Layer-Major Prefill starting...`;
     else if(anyProc && sp.phase === 'prefill') sum.textContent = `Reading incoming prompt/images (${sp.pp_prog}%) — live Δt/s shown above`;
     else if(anyProc) sum.textContent = `Actively generating at ${tg.toFixed(1)} t/s`;
     else sum.textContent = tg > 0 ? `Idle · last run ${tg.toFixed(1)} t/s decode` : 'Idle · waiting for requests';
