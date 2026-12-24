@@ -91,12 +91,13 @@ def build_candidates(ctx, gpus, caps, ram_total_mb, mmap_only=True):
     ranked = hw.rank_gpus(gpus)
     multi = len(ranked) >= 2
     total_vram_gb = sum(g["total_mib"] for g in gpus) / 1024.0
-    load_modes = ("mmap",) if mmap_only else ("mmap", "none")
+    load_modes = ("dio",) if (caps.get("load_mode_dio") and mmap_only) else (("mmap",) if mmap_only else ("dio", "mmap", "none"))
     cands = []
 
     use_host_kv = (ctx >= 524288) and caps["kv_host"]
     topo = "primary_only" if (use_host_kv or not multi) else "multi_best_first"
     kv = "q4_0" if use_host_kv else "q8_0"
+    kv_v = "q4_0" if (use_host_kv or ctx >= 131072) else "q8_0"
 
     if use_host_kv:
         max_kvh = min(8192, int(ram_total_mb * 0.28 // 1024 * 1024))
@@ -108,7 +109,7 @@ def build_candidates(ctx, gpus, caps, ram_total_mb, mmap_only=True):
                 for nc in nc_opts:
                     for cache in cache_opts:
                         cands.append({
-                            "topology": topo, "ctx": ctx, "kv": kv, "load_mode": lm,
+                            "topology": topo, "ctx": ctx, "kv": kv, "kv_v": kv_v, "load_mode": lm,
                             "batch": 512, "ubatch": 512, "ncmoe": nc, "cache": cache,
                             "pub": 2048 if caps["prefill_ubatch"] else 0,
                             "kv_host_mib": kvh, "mtp": False,
@@ -131,7 +132,7 @@ def build_candidates(ctx, gpus, caps, ram_total_mb, mmap_only=True):
                 pub = 1024 if caps["prefill_ubatch"] else 0
                 batch = max(b_ub[0], pub) if mtp else b_ub[0]
                 cands.append({
-                    "topology": topo, "ctx": ctx, "kv": kv, "load_mode": lm,
+                    "topology": topo, "ctx": ctx, "kv": kv, "kv_v": kv_v, "load_mode": lm,
                     "batch": batch, "ubatch": b_ub[1], "ncmoe": nc, "cache": eff_cache,
                     "pub": pub, "kv_host_mib": 0, "mtp": mtp,
                 })
@@ -146,13 +147,15 @@ def build_cmd(binary, caps, model_path, lora_path, mmproj_path, c, topos, split_
         "--host", "127.0.0.1", "--port", str(port),
         "-t", str(threads), "-tb", str(threads),
         "-ngl", "999", "-fa", "on", "-np", "1", "--jinja",
-        "-c", str(c["ctx"]), "-ctk", c["kv"], "-ctv", c["kv"],
+        "-c", str(c["ctx"]), "-ctk", c["kv"], "-ctv", c.get("kv_v", c["kv"]),
         "-b", str(c["batch"]), "-ub", str(c["ubatch"]),
         "-ot", "per_layer_token_embd=CPU",
     ]
     if caps["load_mode"]:
-        cmd.extend(["--load-mode", c["load_mode"], "--lazy-mode", "on" if c["load_mode"] == "mmap" else "off"])
+        cmd.extend(["--load-mode", c["load_mode"], "--lazy-mode", "on" if c["load_mode"] in ("mmap", "dio") else "off"])
     env = dict(os.environ)
+    if caps.get("is_betelgeuse"):
+        env.setdefault("BEL_LAYER_MAJOR", "1")
     if topo["cuda_env"]:
         env["CUDA_VISIBLE_DEVICES"] = topo["cuda_env"]
 
@@ -179,6 +182,10 @@ def build_cmd(binary, caps, model_path, lora_path, mmproj_path, c, topos, split_
         cmd.extend(["--prefill-min-tokens", "4096", "--prefill-ubatch", str(c["pub"])])
     if c["mtp"]:
         cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
+        if caps.get("spec_probabilistic"):
+            cmd.extend(["--spec-draft-sampling", "probabilistic", "--spec-draft-p-min", "0"])
+        if caps.get("draft_kv_types"):
+            cmd.extend(["-ctkd", "q4_0", "-ctvd", "q4_0"])
     return env, cmd
 
 

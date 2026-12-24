@@ -1,45 +1,90 @@
 # llama-moe-workbench
 
-Zero-dependency (Python 3 standard library only) **hardware-aware control panel and pruned zero-swap auto-sweeper** for large Mixture-of-Experts (MoE) GGUF models on **llama.cpp** and **[Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse)** (`bel-server`).
+**Zero-dependency, hardware-aware auto-adaptive control panel, live thinking/screenshot monitor, and zero-swap auto-sweeper for running large Mixture-of-Experts (MoE) GGUF models on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server`) and [`Betelgeuse`](https://github.com/Betelgeuse-AI/Betelgeuse) (`bel-server`).**
 
-Built to solve real-world multi-GPU consumer rig bottlenecks: mixed PCIe link speeds (e.g. PCIe 4.0 x8 + PCIe 3.0 x4), RAM/swap thrashing under pinned memory (`--load-mode none` vs `mmap`), CUDA-Graph VRAM floors (`>= 256 MiB`), speculative MTP buffer sizing (`batch >= prefill_ubatch`), and silent token corruption.
+> **Pure Python 3 standard library — `pip install` nothing.** Auto-detects your GPUs, VRAM, PCIe link speeds, RAM, and swap, then automatically finds, loads, and self-heals the fastest stable configuration for your machine.
 
-## Features
-- **`hw_detect.py`** — Auto-detects all NVIDIA GPUs, VRAM, PCIe gen/lane bandwidth (ranking fastest/largest GPU as `CUDA0` via `CUDA_VISIBLE_DEVICES`), system RAM/swap, CPU cores, and binary capabilities via `--help` probing.
-- **`moe_sweeper.py`** — Pruned two-stage auto-sweeper wrapped in `nice -n 19 ionice -c 3` (never freezes your desktop). Enforces three mandatory gates on every candidate:
-  1. **Passkey + Coherence Gate** (rejects garbled output / repetition loops / failed recall)
-  2. **Zero-Swap RAM Gate** (`VmSwap`, system swap growth, `pswpin`/`pswpout`, and `MemAvailable`)
-  3. **VRAM Headroom Gate** (`>= 256 MiB` free on primary GPU to keep CUDA Graphs active, with automatic dual-GPU OOM split recovery)
-  Outputs `sweep_results.csv` and `tuned_tiers.json`.
-- **`moe_control.py`** — Local web UI (`http://127.0.0.1:8788`) that loads `tuned_tiers.json` winners, auto-configures `CUDA_VISIBLE_DEVICES`, `models.ini`, `Nice=10` systemd user units, GPU vision offloading (`--mmproj-device` on idle secondary GPUs at `512K-1M`), and rotating snapshots.
+Works with **Open WebUI**, **OpenCode**, **Cline**, **OpenSky**, and any OpenAI-compatible client across **Qwen**, **DeepSeek**, **Mixtral**, **GLM**, **Llama 4**, and other GGUF models.
 
-## Quickstart
+---
 
-1. Clone and inspect detected hardware:
+## Problems This Solves (Why People Use It)
+
+- **"I don't know how to load a large MoE GGUF model on my GPUs (`--tensor-split`, `-ncmoe`, `-ot`, `-ctk/-ctv`)."**
+  `moe_control.py` probes your live free VRAM, ranks your fastest PCIe GPU as `CUDA0`, estimates how many MoE layers to offload, and generates the exact `models.ini` + launch config automatically.
+- **"`failed to allocate compute pp buffers` or `CUDA out of memory` when desktop apps/browsers are open."**
+  Before loading, `moe_control.py` measures **actual live free VRAM** and runs an **8-attempt multi-knob self-healing loop**:
+  `tensor-split balance` → `prefill-ubatch trim (1024→512→256)` → `MoE CPU offload bump (ncmoe += 2)` → `MoE cache trim` → `GPU→CPU vision fallback` → `CUDA-Graph headroom floor check (>= 256 MiB)` → live inference sanity check, with automatic rollback on failure.
+- **"My PC freezes or swaps 8+ GB to disk when loading MoE models on 32 GB RAM."**
+  Uses `--load-mode dio --lazy-mode on` (Direct I/O selective host pinning when supported, else `mmap`), asymmetric `q8_0/q4_0` KV cache, and enforces hard zero-swap gates in `moe_sweeper.py` (`nice -n 19 ionice -c 3`).
+- **"I can't see what my local agent (OpenCode / Cline / OpenSky) is thinking or looking at."**
+  Built-in **Single-Window Live Monitor & Transparent Tap Proxy (`:18088 → :18081`)** displays incoming screenshots as thumbnails, live streaming `reasoning_content` / `<think>` tokens, replies, and tool calls — and **transparently upgrades non-streaming (`stream: false`) requests to SSE upstream** so you watch thoughts stream live while clients still receive standard JSON.
+- **"Running two tools (e.g. Cline/OpenCode + a desktop vision agent) wipes the KV cache every turn."**
+  Built-in **Custom Multi-Slot KV Controls (`--parallel 1–8`, `--kv-unified`, `--no-cache-idle-slots`)** keep multiple apps hot simultaneously in one shared VRAM pool with automatic prefix routing (LCP similarity) — zero client code changes required.
+- **"Vision screenshots take 20+ seconds on CPU."**
+  **Dynamic GPU Vision Auto-Placement** automatically puts `mmproj` on whichever GPU has the most free VRAM (`--mmproj-offload --mmproj-device CUDA0/CUDA1`), cutting screenshot encoding from ~21s to ~4–6s, with automatic CPU fallback if VRAM gets tight.
+
+---
+
+## 3-Step Quickstart
+
+### 1. Clone and inspect your detected hardware
 
     git clone https://github.com/thewittyrobin/llama-moe-workbench.git
     cd llama-moe-workbench
     python3 hw_detect.py
 
-2. Copy `config.example.json` to `config.local.json` and point to your `bel-server` / `llama-server` binaries and GGUF models.
+### 2. Configure your binaries and GGUF models
 
-3. Find the fastest zero-swap configs for your hardware:
+    cp config.example.json config.local.json
+
+Edit `config.local.json` to point to your `llama-server` or `bel-server` binary and GGUF model path(s) (or choose **"Custom GGUF Path..."** directly inside the Web UI).
+
+*Works with `systemd --user` automatically if available, or seamlessly runs `llama-server`/`bel-server` as a managed subprocess on any Linux / WSL2 / container setup (`"process_mode": "auto"`).*
+
+### 3. Launch the Auto-Adaptive Control Panel & Live Tap Proxy
+
+    python3 moe_control.py
+
+- **Control Panel & Live Monitor:** `http://127.0.0.1:8788`
+- **Live Tap Proxy (for Open WebUI / OpenCode / Cline / OpenSky):** `http://127.0.0.1:18088/v1` *(plain `http://`, API key blank)*
+
+### Optional: Run the Zero-Swap Pruned Auto-Sweeper
+
+Find the mathematically fastest zero-swap, passkey-verified config for every context tier (`32K`–`1M`) on your exact hardware:
 
     python3 moe_sweeper.py \
       --binary /path/to/bel-server \
       --model /path/to/model.gguf \
       --tiers 32k,64k,128k,256k,512k,1m
 
-4. Launch the Production Control Panel (`http://127.0.0.1:8788`):
+Results are written to `sweep_results.csv` and `tuned_tiers.json` (automatically picked up by `moe_control.py`).
 
-    python3 moe_control.py
+---
 
-## Example Measured Results (Mixed Dual-GPU Rig: 16 GB PCIe 4.0 x8 + 8 GB PCIe 3.0 x4, 32 GB RAM, Qwen4-35B-A3B UD-IQ4_XS)
-- **32K (`q8_0`, `mmap`, MTP):** `1,559 t/s` prefill, `75.0 t/s` decode, `0.0 MiB` swap
-- **64K (`q8_0`, `mmap`, MTP):** `1,045 t/s` prefill, `83.8 t/s` decode, `0.0 MiB` swap (`22.4 GiB` free RAM)
-- **128K (`q8_0`, `mmap`, MTP):** `909 t/s` prefill, **91.1 t/s** decode, `0.0 MiB` swap (`22.6 GiB` free RAM)
-- **256K (`q8_0`, `mmap`):** `758 t/s` prefill, `41.6-47.5 t/s` decode, `0.0 MiB` swap (`23.0 GiB` free RAM)
-- **1M (`q4_0` host-KV, primary GPU only):** `325 t/s` prefill, `29.1 t/s` decode, `0.0 MiB` swap (secondary GPU 100% free)
+## Real-World Verified Results (Mixed Dual-GPU Consumer Rig)
+
+Measured on **RTX 5060 Ti (16 GB, PCIe 4.0 x8) + RTX 3070 Ti (8 GB, PCIe 3.0 x4) + Ryzen 5 5600X + 31 GiB RAM** running **Qwen4-35B-A3B** (`q8_0/q4_0` KV, `--load-mode dio --lazy-mode on`, entropy-guided `-ot`, probabilistic MTP, `BEL_LAYER_MAJOR=1`, `0.0 MiB` swap):
+
+| Workload / Model | Context | Cold Prefill | Decode (`temp=1.0`) | GPU Vision (`mmproj-BF16`) | `VmSwap` |
+|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B UD-Q4_K_XL** (256K daily driver) | `262K` | **`1,713 t/s`** | **`64 t/s`** shallow / **`44–58 t/s`** @ 74K–124K | **`4.2s`** (`CUDA1`, `5.0×` vs CPU) | `0.0 MiB` |
+| **Qwen4-35B UD-Q5_K_XL** (131K–256K max IQ) | `131K–256K` | **`1,774 t/s`** | **`58 t/s`** shallow / **`45 t/s`** @ 117K | **`5.8s`** (`CUDA0`, `3.7×` vs CPU) | `0.0 MiB` |
+| **Qwen4-35B Stock UD-IQ4_XS** | `262K` | **`1,276 t/s`** | **`102 t/s`** shallow / **`46–54 t/s`** @ 124K | **`CUDA1`** | `0.0 MiB` |
+| **Dual-App Hot KV** (`-np 2 --kv-unified --no-cache-idle-slots`) | `262K` shared | **`1,253 t/s`** | **`47 t/s`** · **`381 ms`** app switch (`14.7K` cached) | **`4.4s`** | `0.0 MiB` |
+
+---
+
+## FAQ & Troubleshooting
+
+- **Why am I not seeing thoughts in the Live Monitor?**
+  Make sure your client (Open WebUI, OpenCode, Cline, OpenSky) points to the **Tap Proxy** at `http://127.0.0.1:18088/v1` (plain `http://`, not `https://`), not `:18081/v1` directly.
+- **Why does `llama-server` wipe my first app's KV cache when I use `--parallel 2 --kv-unified`?**
+  `llama-server` enables `--cache-idle-slots` by default, which clears idle slots under `--kv-unified`. `moe_control.py` automatically sets `--no-cache-idle-slots` + `--cache-ram 0` when using unified multi-slot KV so both apps stay hot in VRAM.
+- **Can I use this with stock `llama.cpp` (without Betelgeuse)?**
+  Yes! `hw_detect.py` probes `<binary> --help` and only emits flags your binary actually supports. Betelgeuse-only options (`--moe-cache-mib`, `--prefill-ubatch`, `BEL_LAYER_MAJOR=1`) are automatically omitted on stock `llama-server`.
+- **Does it require `systemd`?**
+  No. Set `"process_mode": "auto"` (default) or `"subprocess"` in `config.local.json` and `moe_control.py` will manage `llama-server`/`bel-server` directly.
 
 ## License
 MIT
