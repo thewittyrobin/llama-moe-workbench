@@ -332,6 +332,8 @@ def parse_live_speeds(n=260):
     raw = ROUTER.tail_logs(n=n)
     pp_hist = []
     tg_hist = []
+    timeline = []
+    pp_prev = {}
     slot_speeds = {}
     last_pp = None
     last_pp_prog = 0.0
@@ -350,8 +352,20 @@ def parse_live_speeds(n=260):
         m = re_pp_live.search(ln)
         if m:
             sid, nt, prog, tps = int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))
-            last_pp, last_pp_prog, last_pp_toks, last_phase = tps, prog, nt, "prefill"
-            slot_speeds[f"S{sid}"] = {"mode": "pp", "tps": round(tps, 1), "toks": nt, "prog": round(prog * 100)}
+            tm = re.search(r"t\s*=\s*([\d.]+)\s*s", ln)
+            cur_t = float(tm.group(1)) if tm else 0.0
+            prev = pp_prev.get(sid)
+            inst_tps = tps
+            if prev and cur_t > prev[0] and nt > prev[1]:
+                inst_tps = (nt - prev[1]) / (cur_t - prev[0])
+            if prev is None or nt < prev[1]:
+                pp_prev[sid] = (cur_t, nt)
+            else:
+                pp_prev[sid] = (cur_t, nt)
+            inst_tps = max(0.0, min(5000.0, inst_tps))
+            timeline.append({"kind": "pp", "slot": f"S{sid}", "tps": round(inst_tps, 1), "avg": round(tps, 1), "toks": nt, "prog": round(prog*100, 1)})
+            last_pp, last_pp_prog, last_pp_toks, last_phase = inst_tps, prog, nt, "prefill"
+            slot_speeds[f"S{sid}"] = {"mode": "pp", "tps": round(inst_tps, 1), "avg_tps": round(tps, 1), "toks": nt, "prog": round(prog * 100)}
             continue
         m = re_pp_done.search(ln)
         if m:
@@ -365,6 +379,7 @@ def parse_live_speeds(n=260):
             sid, ng, tg_avg, tg_3s = int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4))
             last_tg, last_phase = tg_3s, "decode"
             tg_hist.append({"slot": f"S{sid}", "tps": round(tg_3s, 1), "avg": round(tg_avg, 1), "n": ng})
+            timeline.append({"kind": "tg", "slot": f"S{sid}", "tps": round(tg_3s, 1), "avg": round(tg_avg, 1), "toks": ng})
             slot_speeds[f"S{sid}"] = {"mode": "tg", "tps": round(tg_3s, 1), "toks": ng}
             continue
         m = re_tg_done.search(ln)
@@ -393,6 +408,7 @@ def parse_live_speeds(n=260):
         "mtp": last_mtp,
         "pp_hist": pp_hist[-14:],
         "tg_hist": tg_hist[-40:],
+        "timeline": timeline[-120:],
         "slot_speeds": slot_speeds,
     }
 
@@ -1034,6 +1050,8 @@ class TapStore:
         self.paused = False
         self.app_ctx = {}
         self.max_images_kept = int(CFG.get('max_images_kept', 4))
+        self.app_trim_drop = {}  # app_id -> sticky count of oldest images omitted
+        self.trim_slack = 8      # allow +8 new images before advancing trim boundary (preserves KV cache!)
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -1065,22 +1083,41 @@ class TapStore:
             self.images.clear()
             self.img_order.clear()
             self.app_ctx.clear()
+            self.app_trim_drop.clear()
 
 
     def set_max_images(self, val):
         with self.lock:
             v = int(val)
             self.max_images_kept = 0 if v <= 0 else min(100, v)
+            self.app_trim_drop.clear()
             return self.max_images_kept
 
     def trim_old_images(self, req_obj):
-        """Keep only the newest N image_url blocks across messages; replace older ones with a short note."""
+        """Sticky prefix-preserving trimmer: keeps oldest omitted boundary pinned so the KV cache
+        is NOT wiped on every single new screenshot. Only advances when kept images > limit + trim_slack."""
         limit = self.max_images_kept
         if limit <= 0:
             return req_obj, 0
         msgs = req_obj.get("messages")
         if not isinstance(msgs, list):
             return req_obj, 0
+
+        # Fingerprint app/conversation stream
+        tools_obj = req_obj.get("tools") or []
+        first_txt = ""
+        for m in msgs[:2]:
+            c = m.get("content")
+            if isinstance(c, str) and c:
+                first_txt = c[:400]; break
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                        first_txt = part["text"][:400]; break
+                if first_txt:
+                    break
+        app_id = hashlib.sha1((first_txt + "|" + str(len(tools_obj))).encode("utf-8", errors="ignore")).hexdigest()[:6]
+
         locs = []
         for mi, m in enumerate(msgs):
             c = m.get("content")
@@ -1088,16 +1125,34 @@ class TapStore:
                 for pi, part in enumerate(c):
                     if isinstance(part, dict) and part.get("type") == "image_url":
                         locs.append((mi, pi))
-        if len(locs) <= limit:
+
+        n_imgs = len(locs)
+        if n_imgs <= limit:
+            # New/short conversation: reset sticky drop pointer
+            with self.lock:
+                self.app_trim_drop.pop(app_id, None)
             return req_obj, 0
-        drop_n = len(locs) - limit
-        for mi, pi in locs[:drop_n]:
+
+        with self.lock:
+            sticky_drop = int(self.app_trim_drop.get(app_id, 0))
+            if sticky_drop == 0:
+                # First trim on this stream: pin boundary at (n_imgs - limit)
+                sticky_drop = n_imgs - limit
+            elif n_imgs - sticky_drop > limit + self.trim_slack:
+                # Batch-advance only once slack (+8 screenshots) is full -> 8 consecutive KV cache hits!
+                sticky_drop = n_imgs - limit
+            elif sticky_drop >= n_imgs:
+                sticky_drop = max(0, n_imgs - limit)
+            self.app_trim_drop[app_id] = sticky_drop
+
+        if sticky_drop <= 0:
+            return req_obj, 0
+        for mi, pi in locs[:sticky_drop]:
             msgs[mi]["content"][pi] = {
                 "type": "text",
                 "text": "[older screenshot omitted by Tap Proxy to save context & prefill time]",
             }
-        return req_obj, drop_n
-
+        return req_obj, sticky_drop
     def set_paused(self, val):
         with self.lock:
             self.paused = bool(val)
@@ -1662,6 +1717,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="adv-only">
+        <div class="spd-gbox" style="margin-top:10px" data-tip="High-DPI real-time timeline of instantaneous Reading/Prefill bursts (cyan) and rolling Typing/Decode speeds (emerald). Hover anywhere along the chart for exact values.">
+          <div class="flex-between" style="font-size:10.5px;color:var(--m);margin-bottom:4px">
+            <span>HIGH-DPI LIVE SPEED TIMELINE (instantaneous Prefill vs Decode · last 120 samples)</span>
+            <span class="mono" id="spd-hd-readout">hover chart to inspect</span>
+          </div>
+          <div style="position:relative;width:100%;height:180px">
+            <canvas id="spd-hd-canvas" style="width:100%;height:180px;display:block;border-radius:6px;background:#05080f"></canvas>
+          </div>
+          <div class="flex-between" style="font-size:10px;color:var(--m);margin-top:4px">
+            <span><span style="display:inline-block;width:9px;height:3px;background:#22d3ee;vertical-align:middle;margin-right:4px"></span>Prefill Δt/s (left axis) &nbsp; <span style="display:inline-block;width:9px;height:3px;background:#10b981;vertical-align:middle;margin-right:4px"></span>Decode tg_3s (right axis)</span>
+            <span class="mono" id="spd-hd-count">0 samples</span>
+          </div>
+        </div>
         <div class="spd-adv-grid">
           <div class="spd-gbox" data-tip="Rolling line graph of recent Typing (Decode) speed samples (tg_3s, tokens/sec). Dashed line marks the 40 t/s fast-interactive benchmark.">
             <div class="flex-between" style="font-size:10.5px;color:var(--m);margin-bottom:4px">
@@ -2443,6 +2511,117 @@ function _rateSpeed(tps, kind){
   return               ['Slow',    '#42191d', '#fb7185'];
 }
 
+
+let _hdTimeline = [], _hdHoverX = null;
+function drawHiDpiSpeedChart(tl){
+  _hdTimeline = tl || [];
+  const cv = document.getElementById('spd-hd-canvas');
+  if(!cv || cv.offsetParent === null) return;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const cw = Math.max(300, cv.clientWidth || 720), ch = 180;
+  if(cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)){
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+
+  const cntEl = document.getElementById('spd-hd-count');
+  if(cntEl) cntEl.textContent = `${_hdTimeline.length} samples`;
+
+  const pad = { l: 46, r: 40, t: 14, b: 22 };
+  const pw = cw - pad.l - pad.r, ph = ch - pad.t - pad.b;
+
+  // Background grid
+  ctx.strokeStyle = '#162033'; ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, monospace';
+  for(let i=0;i<=4;i++){
+    const gy = pad.t + (ph * i / 4);
+    ctx.beginPath(); ctx.moveTo(pad.l, gy); ctx.lineTo(cw - pad.r, gy); ctx.stroke();
+  }
+
+  if(_hdTimeline.length < 2){
+    ctx.fillStyle = '#64748b'; ctx.textAlign = 'center';
+    ctx.fillText('Waiting for live prefill / decode samples...', cw / 2, ch / 2 + 4);
+    return;
+  }
+
+  const ppMax = Math.max(500, Math.ceil(Math.max(100, ..._hdTimeline.filter(x=>x.kind==='pp').map(x=>x.tps)) * 1.15 / 100) * 100);
+  const tgMax = Math.max(60, Math.ceil(Math.max(20, ..._hdTimeline.filter(x=>x.kind==='tg').map(x=>x.tps)) * 1.15 / 10) * 10);
+
+  // Dual Y-axis labels
+  ctx.fillStyle = '#22d3ee'; ctx.textAlign = 'right';
+  for(let i=0;i<=4;i++){
+    const v = Math.round(ppMax * (1 - i/4));
+    ctx.fillText(String(v), pad.l - 6, pad.t + (ph * i / 4) + 3);
+  }
+  ctx.fillStyle = '#10b981'; ctx.textAlign = 'left';
+  for(let i=0;i<=4;i++){
+    const v = Math.round(tgMax * (1 - i/4));
+    ctx.fillText(String(v), cw - pad.r + 6, pad.t + (ph * i / 4) + 3);
+  }
+
+  const mx = i => pad.l + (i / Math.max(1, _hdTimeline.length - 1)) * pw;
+  const myPP = v => pad.t + (1 - Math.min(1, v / ppMax)) * ph;
+  const myTG = v => pad.t + (1 - Math.min(1, v / tgMax)) * ph;
+
+  // Draw Prefill segments (cyan)
+  ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 2; ctx.beginPath();
+  let started = false;
+  _hdTimeline.forEach((pt, i) => {
+    if(pt.kind === 'pp'){
+      const x = mx(i), y = myPP(pt.tps);
+      if(!started){ ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    } else started = false;
+  });
+  ctx.stroke();
+  ctx.fillStyle = '#22d3ee';
+  _hdTimeline.forEach((pt, i) => {
+    if(pt.kind === 'pp'){ ctx.beginPath(); ctx.arc(mx(i), myPP(pt.tps), 2.3, 0, Math.PI*2); ctx.fill(); }
+  });
+
+  // Draw Decode segments (emerald)
+  ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2; ctx.beginPath();
+  started = false;
+  _hdTimeline.forEach((pt, i) => {
+    if(pt.kind === 'tg'){
+      const x = mx(i), y = myTG(pt.tps);
+      if(!started){ ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    } else started = false;
+  });
+  ctx.stroke();
+
+  // Interactive hover crosshair
+  if(_hdHoverX !== null && _hdHoverX >= pad.l && _hdHoverX <= cw - pad.r){
+    const idx = Math.max(0, Math.min(_hdTimeline.length - 1, Math.round(((_hdHoverX - pad.l) / pw) * (_hdTimeline.length - 1))));
+    const pt = _hdTimeline[idx];
+    const hx = mx(idx);
+    ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.setLineDash([3,3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, ch - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    const hy = pt.kind === 'pp' ? myPP(pt.tps) : myTG(pt.tps);
+    ctx.fillStyle = pt.kind === 'pp' ? '#67e8f9' : '#6ee7b7';
+    ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI*2); ctx.fill();
+    const rd = document.getElementById('spd-hd-readout');
+    if(rd) rd.textContent = `${pt.slot} · ${pt.kind==='pp'?'PREFILL Δt/s':'DECODE tg_3s'}: ${pt.tps} t/s (avg ${pt.avg}) · ${(pt.toks||0).toLocaleString()} tok`;
+  }
+}
+document.addEventListener('pointermove', e => {
+  const cv = document.getElementById('spd-hd-canvas');
+  if(!cv || e.target !== cv) return;
+  const r = cv.getBoundingClientRect();
+  _hdHoverX = e.clientX - r.left;
+  drawHiDpiSpeedChart(_hdTimeline);
+});
+document.addEventListener('pointerout', e => {
+  if(e.target && e.target.id === 'spd-hd-canvas'){
+    _hdHoverX = null;
+    const rd = document.getElementById('spd-hd-readout');
+    if(rd) rd.textContent = 'hover chart to inspect';
+    drawHiDpiSpeedChart(_hdTimeline);
+  }
+});
+
 function renderLiveSpeeds(sp, slots){
   if(!sp) return;
   const pp = Number(sp.pp_tps || 0), tg = Number(sp.tg_tps || 0);
@@ -2464,11 +2643,15 @@ function renderLiveSpeeds(sp, slots){
 
   const anyProc = (slots || []).some(s => s.is_processing);
   const sum = document.getElementById('spd-summary');
+  const anyPrefill = (slots || []).some(s => s.is_processing && (s.n_decoded || 0) === 0);
   if(sum){
-    if(anyProc && sp.phase === 'prefill') sum.textContent = `Reading incoming prompt/images (${sp.pp_prog}%)...`;
+    if(anyPrefill && sp.pp_prog >= 100) sum.textContent = `⚡ Layer-Major Prefill running (stats update on completion)...`;
+    else if(anyProc && sp.phase === 'prefill') sum.textContent = `Reading incoming prompt/images (${sp.pp_prog}%) — live Δt/s shown above`;
     else if(anyProc) sum.textContent = `Actively generating at ${tg.toFixed(1)} t/s`;
     else sum.textContent = tg > 0 ? `Idle · last run ${tg.toFixed(1)} t/s decode` : 'Idle · waiting for requests';
   }
+
+  drawHiDpiSpeedChart(sp.timeline || []);
 
   // Per-slot speed badges
   const ss = document.getElementById('spd-slots');
