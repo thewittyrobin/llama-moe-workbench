@@ -187,6 +187,7 @@ class RouterManager:
                 env["CUDA_VISIBLE_DEVICES"] = plan["cuda_visible_devices"]
             if plan.get("layer_major") and plan.get("caps", {}).get("is_betelgeuse"):
                 env["BEL_LAYER_MAJOR"] = "1"
+                env["BEL_MTMD_KEEP_PREFILL"] = "1"
             cmd = [
                 plan["binary"], "--models-preset", str(INI_PATH),
                 "--models-max", "1", "--host", ROUTER_HOST,
@@ -677,7 +678,7 @@ def write_plan_files(plan):
                 raise ValueError("Invalid CUDA_VISIBLE_DEVICES format")
             env_lines += f'Environment="CUDA_VISIBLE_DEVICES={cdev}"\n'
         if plan["layer_major"] and plan["caps"]["is_betelgeuse"]:
-            env_lines += 'Environment="BEL_LAYER_MAJOR=1"\n'
+            env_lines += 'Environment="BEL_LAYER_MAJOR=1"\nEnvironment="BEL_MTMD_KEEP_PREFILL=1"\n'
         SERVICE_PATH.parent.mkdir(parents=True, exist_ok=True)
         SERVICE_PATH.write_text(
             "[Unit]\nDescription=LLM MoE Router (Managed by llama-moe-workbench)\nAfter=network-online.target\n\n"
@@ -701,6 +702,10 @@ def write_plan_files(plan):
         "sleep-idle-seconds": str(plan["idle_seconds"]),
     }
     g_rem = set()
+    if plan["parallel"] > 1:
+        g_upd["no-cont-batching"] = "true"
+    else:
+        g_rem.add("no-cont-batching")
     if plan["kv_unified"] and plan["parallel"] > 1:
         g_upd["kv-unified"] = "true"
         if plan["caps"]["no_cache_idle_slots"]:
@@ -747,7 +752,7 @@ def write_plan_files(plan):
         m_upd["n-cpu-moe"] = str(plan["ncmoe"]); m_rem.discard("n-cpu-moe")
     if plan["cache_mib"] > 0 and plan["caps"]["moe_cache"]:
         m_upd["moe-cache-mib"] = str(plan["cache_mib"]); m_rem.discard("moe-cache-mib")
-        m_upd["moe-cache-cpu-share"] = "0.00"; m_rem.discard("moe-cache-cpu-share")
+        m_upd["moe-cache-cpu-share"] = "0.60"; m_rem.discard("moe-cache-cpu-share")
     if plan["pub"] > 0 and plan["caps"]["prefill_ubatch"]:
         m_upd["prefill-min-tokens"] = "4096"; m_rem.discard("prefill-min-tokens")
         m_upd["prefill-ubatch"] = str(plan["pub"]); m_rem.discard("prefill-ubatch")
@@ -1072,6 +1077,8 @@ class TapStore:
         self.max_images_kept = int(CFG.get('max_images_kept', 4))
         self.app_trim_drop = {}  # app_id -> sticky count of oldest images omitted
         self.trim_slack = 8      # allow +8 new images before advancing trim boundary (preserves KV cache!)
+        self.pin_loaded_model = bool(CFG.get('pin_loaded_model', True))
+        self._pinned_cache = (0.0, None)
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -1112,6 +1119,24 @@ class TapStore:
             self.max_images_kept = 0 if v <= 0 else min(100, v)
             self.app_trim_drop.clear()
             return self.max_images_kept
+
+    def set_pin_loaded_model(self, val):
+        with self.lock:
+            self.pin_loaded_model = bool(val)
+            return self.pin_loaded_model
+
+    def get_pinned_loaded_model(self):
+        with self.lock:
+            if not self.pin_loaded_model:
+                return None
+            ts, cached_id = self._pinned_cache
+        now = time.monotonic()
+        if now - ts < 1.0:
+            return cached_id
+        loaded_id = get_loaded_child_info().get("id")
+        with self.lock:
+            self._pinned_cache = (now, loaded_id)
+        return loaded_id
 
     def trim_old_images(self, req_obj):
         """Sticky prefix-preserving trimmer: keeps oldest omitted boundary pinned so the KV cache
@@ -1178,7 +1203,7 @@ class TapStore:
             self.paused = bool(val)
             return self.paused
 
-    def start_trace(self, path, req_obj, trimmed_images=0):
+    def start_trace(self, path, req_obj, trimmed_images=0, rerouted_from=""):
         with self.lock:
             if self.paused:
                 return None
@@ -1236,6 +1261,7 @@ class TapStore:
             "images": images_meta, "messages_tail": parsed[-6:],
             "est_img_tokens": est_img_tok, "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
             "trimmed_images": int(trimmed_images or 0),
+            "rerouted_from": str(rerouted_from or ""),
             "app_id": app_id, "app_label": app_lbl,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
@@ -1338,7 +1364,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1427,9 +1453,14 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                 req_obj = json.loads(body.decode("utf-8"))
                 client_stream = bool(req_obj.get("stream", False))
                 orig_model = req_obj.get("model", "")
+                rerouted_from = ""
+                pinned_id = TAP.get_pinned_loaded_model()
+                if pinned_id and orig_model and orig_model != pinned_id:
+                    rerouted_from = orig_model
+                    req_obj["model"] = pinned_id
                 req_obj, trimmed_n = TAP.trim_old_images(req_obj)
-                tid = TAP.start_trace(self.path, req_obj, trimmed_images=trimmed_n)
-                need_reencode = (trimmed_n > 0)
+                tid = TAP.start_trace(self.path, req_obj, trimmed_images=trimmed_n, rerouted_from=rerouted_from)
+                need_reencode = (trimmed_n > 0) or bool(rerouted_from)
                 if (not client_stream) and ("/chat/completions" in self.path) and req_obj.get("n", 1) == 1:
                     up = dict(req_obj); up["stream"] = True
                     send_body = json.dumps(up).encode("utf-8")
@@ -1730,6 +1761,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
         <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agents like OpenCode/OpenSky never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
+        <button id="btn-pin-model" class="active" onclick="togglePinModel()" data-tip="Anti-Ping-Pong Lock (recommended with --models-max 1): if a tool, subagent, or old session requests a different model while one is already loaded in VRAM, transparently route it to the loaded model instead of triggering a 19s LRU eviction and wiping your KV cache.">🔒 Pin Model: ON</button>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
       </div>
@@ -2019,6 +2051,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <!-- Interactive Cross-Tab Spotlight Tour -->
+<div id="tip-float"></div>
 <div id="tour-shield" onclick="closeTour(false)"></div>
 <div id="tour-spot"></div>
 <div id="tour-card">
@@ -2256,6 +2289,7 @@ try{ const sh=localStorage.getItem('wb_pane_h'); if(sh) setPaneSize(sh); }catch(
 function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); const b=document.getElementById('btn-copy'); b.textContent='Copied ✓'; setTimeout(()=>b.textContent='Copy URL',1500); }
 async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
 async function setMaxImages(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_images_kept:Number(v)})}); pollMonitor(); }
+async function togglePinModel(){ const cur = !(window._lastMon && window._lastMon.pin_loaded_model === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin_loaded_model: !cur})}); pollMonitor(); }
 async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
 function updatePaneText(el, txt){ if(el.textContent===txt) return; const st=(el.scrollHeight-el.scrollTop-el.clientHeight)<40; el.textContent=txt; if(st) el.scrollTop=el.scrollHeight; }
@@ -2376,6 +2410,12 @@ function renderTraces(data){
   tapUrl = data.tap_url || '';
   const pb = document.getElementById('btn-pause');
   if(pb) pb.textContent = data.paused ? '▶ Resume Capture' : '⏸ Pause Capture';
+  const pm = document.getElementById('btn-pin-model');
+  if(pm && data.pin_loaded_model !== undefined){
+    pm.textContent = data.pin_loaded_model ? '🔒 Pin Model: ON' : '🔓 Pin Model: OFF';
+    pm.classList.toggle('active', !!data.pin_loaded_model);
+    pm.style.borderColor = data.pin_loaded_model ? 'var(--g)' : 'var(--am)';
+  }
   const mi = document.getElementById('c-max-img');
   if(mi && data.max_images_kept !== undefined && String(data.max_images_kept) !== mi.value && document.activeElement !== mi) mi.value = String(data.max_images_kept);
   document.getElementById('tap-url-box').textContent = tapUrl;
@@ -2450,7 +2490,7 @@ function renderTraces(data){
     <span class="ctx-bar" data-tip="Cyan = Images (${imgPct}%) · Green = Text & Tools (${txtPct}%)"><span class="seg-img" style="width:${imgPct}%"></span><span class="seg-txt" style="width:${txtPct}%"></span></span>
     <span style="color:#22d3ee" data-tip="Estimated image token footprint (${ims.length} screenshots attached).">🖼 ${ims.length} img (~${_fmtTok(imgTok)} tok · ${imgPct}%)</span>
     <span style="color:#10b981" data-tip="Estimated text + tool schema token footprint.">📝 Text (~${_fmtTok(txtTok)} tok · ${txtPct}%)</span>
-    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}`;
+    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}${t.rerouted_from?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="Anti-Ping-Pong Lock prevented an LRU eviction: rerouted incoming model request to the already-loaded VRAM model.">🔒 Pinned: ${esc(t.rerouted_from)} → ${esc(t.model)}</span>`:''}`;
 
   // Compact 3D Rolodex / Cover-Flow Carousel OR Exploded Grid View
   const mw = el.querySelector('[data-r="media-wrap"]');
@@ -3355,8 +3395,11 @@ class Handler(BaseHTTPRequestHandler):
             TAP.clear()
             self._json({"ok": True})
         elif p == "/api/traces/settings":
-            val = TAP.set_max_images(body.get("max_images_kept", 4))
-            self._json({"ok": True, "max_images_kept": val})
+            if "max_images_kept" in body:
+                TAP.set_max_images(body.get("max_images_kept", 4))
+            if "pin_loaded_model" in body:
+                TAP.set_pin_loaded_model(body.get("pin_loaded_model"))
+            self._json({"ok": True, "max_images_kept": TAP.max_images_kept, "pin_loaded_model": TAP.pin_loaded_model})
         elif p == "/api/traces/pause":
             paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
             self._json({"ok": True, "paused": paused})
