@@ -517,6 +517,26 @@ def resolve_plan(req, live_gpus=None):
         except Exception:
             pass
 
+    # Live-VRAM deficit adjustment: account for active external GPU load (ComfyUI, games, browsers)
+    # so stale idle tuned_tiers.json settings never cause avoidable Attempt-1 OOMs!
+    if gpus and topo.get("order"):
+        by_idx = {g["index"]: g for g in gpus}
+        prim = by_idx.get(topo["order"][0])
+        if prim and prim.get("total_mib", 0) > 0:
+            # Normal Wayland/Plasma/browser idle overhead on primary display GPU ~1800 MiB
+            ext_excess_mib = max(0, int(prim.get("used_mib", 0)) - 1800)
+            if ext_excess_mib >= 300:
+                rem = ext_excess_mib
+                if cache > 1024 and rem > 0:
+                    for target_c in (2048, 1536, 1024):
+                        if cache > target_c and rem >= 256:
+                            saved = cache - target_c
+                            cache = target_c
+                            rem = max(0, rem - saved)
+                if rem >= 400 and ncmoe < 34:
+                    extra_l = min(34 - ncmoe, max(1, int(math.ceil(rem / 520.0))))
+                    ncmoe += extra_l
+
     # NVML-offline fallback: preserve existing CUDA_VISIBLE_DEVICES from systemd unit so we NEVER drop to --split-mode none!
     cuda_env_override = ""
     if not gpus and use_systemd() and SERVICE_PATH.exists():
@@ -787,11 +807,46 @@ def write_plan_files(plan):
     INI_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
     _chmod_600(INI_PATH)
 
+def read_ini_prefs(model_id):
+    """Read existing ctx, parallel, kv-unified, vision prefs from models.ini so auto-heal preserves user intent."""
+    prefs = {"model_id": model_id, "ctx": 262144, "parallel": 2, "kv_unified": True, "vision_mode": "auto", "layer_major": True, "moe_cache": True, "mtp": True, "verify_load": True, "force": True}
+    if not INI_PATH.exists():
+        return prefs
+    try:
+        sec = ""
+        for raw in INI_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#") or s.startswith(";"):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                sec = s[1:-1].strip()
+                continue
+            if "=" not in s:
+                continue
+            k, v = [x.strip() for x in s.split("=", 1)]
+            if sec == "*":
+                if k == "parallel":
+                    prefs["parallel"] = max(1, min(8, int(v)))
+                elif k == "kv-unified":
+                    prefs["kv_unified"] = v.lower() in ("true", "1", "on", "yes")
+            elif sec == model_id:
+                if k == "ctx-size":
+                    prefs["ctx"] = max(4096, int(v))
+                elif k == "mmproj-device" and v.startswith("CUDA"):
+                    prefs["vision_mode"] = v
+                elif k == "no-mmproj-offload" and v.lower() in ("true", "1", "on"):
+                    prefs["vision_mode"] = "cpu"
+    except Exception:
+        pass
+    return prefs
+
+
 class ControlWorker:
     """Live host-VRAM probing + 8-attempt multi-knob self-healing apply worker."""
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.heal_lock = threading.Lock()
         self.busy = False
         self.phase = "Idle"
         self.logs = deque(maxlen=250)
@@ -849,7 +904,20 @@ class ControlWorker:
         except Exception:
             return False, {}
 
-    def _escalate_vram(self, plan, reason):
+    def _escalate_vram(self, plan, reason, oom_dev=None, oom_mib=0.0):
+        # 1. Trim moe-cache-mib first (instant 512-768 MiB freed on CUDA0 with minimal speed loss)
+        if plan["cache_mib"] > 1024:
+            old = plan["cache_mib"]
+            plan["cache_mib"] = 2048 if old > 2048 else (1536 if old > 1536 else 1024)
+            self.log(f"{reason}: trimming moe-cache-mib {old}->{plan['cache_mib']}M.")
+            return True
+        # 2. If the OOM matches mmproj (~500-1150 MiB) on the exact device holding mmproj, offload mmproj to CPU
+        if oom_dev is not None and 500.0 <= oom_mib <= 1150.0 and plan.get("mmproj_dev") == f"CUDA{oom_dev}":
+            old = plan["mmproj_dev"]
+            plan["mmproj_dev"] = "CPU"
+            self.log(f"{reason}: mmproj OOM ({oom_mib:.0f} MiB) on {old} -> falling back mmproj to CPU.")
+            return True
+        # 3. Trim prefill-ubatch from 1024 -> 512 on large contexts
         if plan["pub"] > 512 and plan["ctx"] >= 131072:
             old = plan["pub"]
             plan["pub"] = 512
@@ -857,16 +925,19 @@ class ControlWorker:
                 plan["batch"] = 512
             self.log(f"{reason}: trimming prefill-ubatch {old}->512.")
             return True
+        # 4. Offload +2 MoE layers to CPU (~1.1 GiB freed)
         if plan["ncmoe"] < 34:
             old = plan["ncmoe"]
             plan["ncmoe"] = min(34, old + 2)
             self.log(f"{reason}: bumping MoE CPU offload ncmoe {old}->{plan['ncmoe']}.")
             return True
+        # 5. Drop remaining moe-cache-mib to 0
         if plan["cache_mib"] > 0:
             old = plan["cache_mib"]
-            plan["cache_mib"] = 1024 if old > 1024 else 0
-            self.log(f"{reason}: trimming moe-cache-mib {old}->{plan['cache_mib']}M.")
+            plan["cache_mib"] = 0
+            self.log(f"{reason}: disabling moe-cache-mib {old}->0M.")
             return True
+        # 6. Trim prefill-ubatch to 256
         if plan["pub"] > 256:
             old = plan["pub"]
             plan["pub"] = 256
@@ -874,12 +945,58 @@ class ControlWorker:
                 plan["batch"] = 256
             self.log(f"{reason}: trimming prefill-ubatch {old}->256.")
             return True
+        # 7. Final safety valve: fall back GPU vision to CPU
         if plan.get("mmproj_dev", "").startswith("CUDA"):
             old = plan["mmproj_dev"]
             plan["mmproj_dev"] = "CPU"
             self.log(f"{reason}: falling back mmproj {old}->CPU.")
             return True
         return False
+
+    def auto_heal_sync(self, model_id, trigger_reason="Live VRAM OOM"):
+        """Single-flight synchronous auto-heal invoked automatically by the :18088 Tap Proxy on load OOM."""
+        with self.heal_lock:
+            # Another concurrent request may have just healed and loaded this model while we waited!
+            cur = get_loaded_child_info().get("id")
+            if cur == model_id and ROUTER.status().startswith("active"):
+                return True
+            req = read_ini_prefs(model_id)
+            if model_id not in CFG.get("models", {}):
+                # Fallback to first configured model if caller passed an unknown alias
+                first_id = next(iter(CFG.get("models", {}).keys()), "")
+                if not first_id:
+                    return False
+                req = read_ini_prefs(first_id)
+            plan = resolve_plan(req)
+            if not plan["binary"] or not Path(plan["binary"]).exists() or not plan["model"] or not Path(plan["model"]).exists():
+                return False
+            with self.lock:
+                if self.busy:
+                    pass
+                else:
+                    self.busy = True
+                    self.logs.clear()
+                    self.phase = f"Auto-healing {plan['model_id']} ({trigger_reason})..."
+            # If another UI Apply is already busy, wait for it to finish
+            t0 = time.monotonic()
+            while True:
+                with self.lock:
+                    if not self.busy:
+                        break
+                    # If we initiated this heal, run _worker directly now
+                    if self.phase.startswith("Auto-healing "):
+                        break
+                if time.monotonic() - t0 > 180:
+                    return False
+                time.sleep(0.5)
+            with self.lock:
+                run_now = self.busy and self.phase.startswith("Auto-healing ")
+            if run_now:
+                self.log(f"AUTO-HEAL TRIGGERED ({trigger_reason}) for {plan['model_id']} @ {plan['ctx']:,}")
+                self._worker(req, plan)
+            with self.lock:
+                res = self.last_result or {}
+            return bool(res.get("ok"))
 
     def apply(self, req):
         with self.lock:
@@ -934,6 +1051,8 @@ class ControlWorker:
                 self.log(f"Baseline host state: no NVML GPU telemetry | RAM avail={mem['mem_avail_mb']/1024:.1f}GiB")
 
             seen = set()
+            oom_devs = set()
+            split_shifts = 0
             order = plan.get("gpu_order") or []
             for attempt in range(1, 9):
                 sig = (tuple(plan["split_parts"]), plan["ncmoe"], plan["cache_mib"], plan["pub"], plan["batch"], plan["mmproj_dev"])
@@ -992,20 +1111,26 @@ class ControlWorker:
                 is_oom = is_pp_err or bool(m or m2) or ("out of memory" in logs.lower())
 
                 if attempt < 8 and is_oom:
-                    if (m or m2) and len(order) == 2 and len(plan["split_parts"]) == 2:
-                        dev = int(m.group(2)) if m else int(m2.group(1))
-                        mib = float(m.group(1)) if m else 384.0
-                        step = max(0.4, min(1.4, (mib / 1024.0) * 0.7))
+                    dev = int(m.group(2)) if m else (int(m2.group(1)) if m2 else None)
+                    mib = float(m.group(1)) if m else 0.0
+                    if dev is not None:
+                        oom_devs.add(dev)
+                    # Only shift tensor-split if ONLY 1 GPU has OOM'd and we haven't shifted >= 2 times;
+                    # if both GPUs are tight (or this is a primary-GPU cache/mmproj OOM), shrink total VRAM instead!
+                    if dev is not None and len(oom_devs) == 1 and split_shifts < 2 and len(order) == 2 and len(plan["split_parts"]) == 2 and not (dev == 0 and plan["cache_mib"] > 1536):
+                        step = max(0.35, min(1.0, (max(mib, 384.0) / 1024.0) * 0.6))
                         sp = plan["split_parts"]
                         if dev == 0 and sp[0] > 4.0:
                             plan["split_parts"] = [round(sp[0] - step, 2), round(sp[1] + step, 2)]
+                            split_shifts += 1
                             self.log(f"CUDA0 OOM ({mib:.0f} MiB): shifting split -> {plan['split_parts']}.")
                             continue
                         if dev == 1 and sp[1] > 2.0:
                             plan["split_parts"] = [round(sp[0] + step, 2), round(sp[1] - step, 2)]
+                            split_shifts += 1
                             self.log(f"CUDA1 OOM ({mib:.0f} MiB): shifting split -> {plan['split_parts']}.")
                             continue
-                    if self._escalate_vram(plan, "Detected compute buffer / GPU OOM"):
+                    if self._escalate_vram(plan, f"GPU{dev if dev is not None else '?'} OOM ({mib:.0f} MiB)", oom_dev=dev, oom_mib=mib):
                         continue
 
                 errs = [ln.strip() for ln in logs.splitlines() if " E " in ln or "CUDA" in ln or "failed to" in ln][-4:]
@@ -1078,6 +1203,7 @@ class TapStore:
         self.app_trim_drop = {}  # app_id -> sticky count of oldest images omitted
         self.trim_slack = 8      # allow +8 new images before advancing trim boundary (preserves KV cache!)
         self.pin_loaded_model = bool(CFG.get('pin_loaded_model', True))
+        self.auto_heal_oom = bool(CFG.get('auto_heal_oom', True))
         self._pinned_cache = (0.0, None)
 
     def _store_data_url(self, url):
@@ -1124,6 +1250,20 @@ class TapStore:
         with self.lock:
             self.pin_loaded_model = bool(val)
             return self.pin_loaded_model
+
+    def set_auto_heal_oom(self, val):
+        with self.lock:
+            self.auto_heal_oom = bool(val)
+            return self.auto_heal_oom
+
+    def mark_healed(self, tid, msg="Auto-healed VRAM for live host state"):
+        with self.lock:
+            rec = self.by_id.get(tid)
+            if rec:
+                rec["auto_healed"] = True
+                rec["status"] = "prefill"
+                rec["error"] = ""
+                rec["heal_note"] = msg
 
     def get_pinned_loaded_model(self):
         with self.lock:
@@ -1262,6 +1402,7 @@ class TapStore:
             "est_img_tokens": est_img_tok, "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
             "trimmed_images": int(trimmed_images or 0),
             "rerouted_from": str(rerouted_from or ""),
+            "auto_healed": False, "heal_note": "",
             "app_id": app_id, "app_label": app_lbl,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
@@ -1364,7 +1505,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1477,9 +1618,66 @@ class TapProxyHandler(BaseHTTPRequestHandler):
 
         conn = None
         try:
-            conn = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=600)
-            conn.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
-            resp = conn.getresponse()
+            def _open_upstream():
+                c = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=600)
+                c.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
+                return c, c.getresponse()
+
+            def _is_oom_or_load_fail(status_code, err_bytes):
+                if status_code < 500:
+                    return False
+                low = (err_bytes or b"").decode("utf-8", "ignore").lower()
+                if any(k in low for k in ("failed to load", "out of memory", "cudamalloc", "failed to allocate")):
+                    return True
+                tlog = ROUTER.tail_logs(35).lower()
+                return any(k in tlog for k in ("out of memory", "cudamalloc", "failed to allocate", "failed to load"))
+
+            target_model_id = (req_obj.get("model") if is_chat and body and "req_obj" in locals() else "") or orig_model
+            try:
+                conn, resp = _open_upstream()
+            except (ConnectionRefusedError, OSError) as conn_ex:
+                if is_chat and TAP.auto_heal_oom and target_model_id:
+                    if tid is not None:
+                        TAP.mark_healed(tid, f"Router offline; auto-starting & fitting {target_model_id} to live VRAM...")
+                    if WORKER.auto_heal_sync(target_model_id, "Router offline on request"):
+                        if tid is not None:
+                            TAP.mark_healed(tid, f"Auto-started & fitted {target_model_id} to live VRAM")
+                        conn, resp = _open_upstream()
+                    else:
+                        raise conn_ex
+                else:
+                    raise conn_ex
+
+            if is_chat and TAP.auto_heal_oom and resp.status >= 500 and target_model_id:
+                raw_err = resp.read()
+                conn.close(); conn = None
+                if _is_oom_or_load_fail(resp.status, raw_err):
+                    if tid is not None:
+                        TAP.mark_healed(tid, f"Caught VRAM OOM on {target_model_id}; auto-adapting to live GPU load...")
+                    if WORKER.auto_heal_sync(target_model_id, "Upstream HTTP 500 / VRAM OOM"):
+                        if tid is not None:
+                            TAP.mark_healed(tid, f"Auto-healed VRAM for {target_model_id} & retried cleanly")
+                        conn, resp = _open_upstream()
+                    else:
+                        self.send_response(resp.status, resp.reason)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw_err)))
+                        self.end_headers()
+                        if raw_err:
+                            self.wfile.write(raw_err); self.wfile.flush()
+                        if tid is not None:
+                            TAP.finish_trace(tid, "error", f"HTTP {resp.status} (auto-heal failed)")
+                        return
+                else:
+                    self.send_response(resp.status, resp.reason)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw_err)))
+                    self.end_headers()
+                    if raw_err:
+                        self.wfile.write(raw_err); self.wfile.flush()
+                    if tid is not None:
+                        TAP.finish_trace(tid, "error", f"HTTP {resp.status}")
+                    return
             ctype = resp.getheader("Content-Type", "")
             got_sse = "text/event-stream" in ctype.lower()
             if upgraded and resp.status == 200 and got_sse:
@@ -1761,6 +1959,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
         <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agents like OpenCode/OpenSky never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
+        <button id="btn-auto-heal" class="active" onclick="toggleAutoHeal()" data-tip="Autonomous OOM Self-Healing: if another app (ComfyUI, game, browser) is using VRAM and causes a load OOM or offline error on a client request, automatically probes live GPU headroom, adapts cache/offload, reloads the model, and transparently retries the request.">🩹 Auto-Heal: ON</button>
         <button id="btn-pin-model" class="active" onclick="togglePinModel()" data-tip="Anti-Ping-Pong Lock (recommended with --models-max 1): if a tool, subagent, or old session requests a different model while one is already loaded in VRAM, transparently route it to the loaded model instead of triggering a 19s LRU eviction and wiping your KV cache.">🔒 Pin Model: ON</button>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
@@ -2290,6 +2489,7 @@ function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); 
 async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
 async function setMaxImages(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_images_kept:Number(v)})}); pollMonitor(); }
 async function togglePinModel(){ const cur = !(window._lastMon && window._lastMon.pin_loaded_model === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin_loaded_model: !cur})}); pollMonitor(); }
+async function toggleAutoHeal(){ const cur = !(window._lastMon && window._lastMon.auto_heal_oom === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_heal_oom: !cur})}); pollMonitor(); }
 async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
 function updatePaneText(el, txt){ if(el.textContent===txt) return; const st=(el.scrollHeight-el.scrollTop-el.clientHeight)<40; el.textContent=txt; if(st) el.scrollTop=el.scrollHeight; }
@@ -2416,6 +2616,12 @@ function renderTraces(data){
     pm.classList.toggle('active', !!data.pin_loaded_model);
     pm.style.borderColor = data.pin_loaded_model ? 'var(--g)' : 'var(--am)';
   }
+  const ah = document.getElementById('btn-auto-heal');
+  if(ah && data.auto_heal_oom !== undefined){
+    ah.textContent = data.auto_heal_oom ? '🩹 Auto-Heal: ON' : '🩹 Auto-Heal: OFF';
+    ah.classList.toggle('active', !!data.auto_heal_oom);
+    ah.style.borderColor = data.auto_heal_oom ? 'var(--g)' : 'var(--am)';
+  }
   const mi = document.getElementById('c-max-img');
   if(mi && data.max_images_kept !== undefined && String(data.max_images_kept) !== mi.value && document.activeElement !== mi) mi.value = String(data.max_images_kept);
   document.getElementById('tap-url-box').textContent = tapUrl;
@@ -2490,7 +2696,7 @@ function renderTraces(data){
     <span class="ctx-bar" data-tip="Cyan = Images (${imgPct}%) · Green = Text & Tools (${txtPct}%)"><span class="seg-img" style="width:${imgPct}%"></span><span class="seg-txt" style="width:${txtPct}%"></span></span>
     <span style="color:#22d3ee" data-tip="Estimated image token footprint (${ims.length} screenshots attached).">🖼 ${ims.length} img (~${_fmtTok(imgTok)} tok · ${imgPct}%)</span>
     <span style="color:#10b981" data-tip="Estimated text + tool schema token footprint.">📝 Text (~${_fmtTok(txtTok)} tok · ${txtPct}%)</span>
-    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}${t.rerouted_from?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="Anti-Ping-Pong Lock prevented an LRU eviction: rerouted incoming model request to the already-loaded VRAM model.">🔒 Pinned: ${esc(t.rerouted_from)} → ${esc(t.model)}</span>`:''}`;
+    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}${t.rerouted_from?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="Anti-Ping-Pong Lock prevented an LRU eviction: rerouted incoming model request to the already-loaded VRAM model.">🔒 Pinned: ${esc(t.rerouted_from)} → ${esc(t.model)}</span>`:''}${t.auto_healed?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="${esc(t.heal_note||'Automatically adapted VRAM to live host load and retried cleanly.')}">🩹 Auto-Healed VRAM</span>`:''}`;
 
   // Compact 3D Rolodex / Cover-Flow Carousel OR Exploded Grid View
   const mw = el.querySelector('[data-r="media-wrap"]');
@@ -3399,7 +3605,9 @@ class Handler(BaseHTTPRequestHandler):
                 TAP.set_max_images(body.get("max_images_kept", 4))
             if "pin_loaded_model" in body:
                 TAP.set_pin_loaded_model(body.get("pin_loaded_model"))
-            self._json({"ok": True, "max_images_kept": TAP.max_images_kept, "pin_loaded_model": TAP.pin_loaded_model})
+            if "auto_heal_oom" in body:
+                TAP.set_auto_heal_oom(body.get("auto_heal_oom"))
+            self._json({"ok": True, "max_images_kept": TAP.max_images_kept, "pin_loaded_model": TAP.pin_loaded_model, "auto_heal_oom": TAP.auto_heal_oom})
         elif p == "/api/traces/pause":
             paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
             self._json({"ok": True, "paused": paused})
