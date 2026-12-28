@@ -197,6 +197,8 @@ def preflight_audit(models_dir="~/llama_models", build_dir="~/llama_engines", pr
         "net_mb_s": net_mbs, "warnings": warnings, "resumable": resumable,
         "engines": cat["engines"], "mmproj": cat["mmproj"], "models": models_out,
         "autostart_installed": AUTOSTART_UNIT.exists(),
+        "existing_binaries": {k: v for k, v in (hw.load_config().get("binaries") or {}).items() if v and Path(hw.expand(v)).is_file()},
+        "build_threads_default": max(2, cores - 2),
         "models_dir": str(Path(hw.expand(models_dir))),
         "build_dir": str(Path(hw.expand(build_dir))),
     }
@@ -253,15 +255,35 @@ def estimate_wizard_plan(req, audit=None):
     }
 
 
+def _kill_pg(pid, log_fn=None, label="process group"):
+    try:
+        pgid = os.getpgid(int(pid))
+    except Exception:
+        pgid = int(pid)
+    if pgid <= 1:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+        if log_fn:
+            log_fn(f"Sent SIGTERM to {label} (PGID {pgid})")
+    except Exception:
+        try: os.kill(int(pid), signal.SIGTERM)
+        except Exception: pass
+    time.sleep(0.4)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        try: os.kill(int(pid), signal.SIGKILL)
+        except Exception: pass
+
+
 def cleanup_orphan_pid(log_fn=None):
     if not PID_FILE.exists():
         return
     try:
         pid = int(PID_FILE.read_text().strip())
         if pid > 1:
-            os.kill(pid, signal.SIGTERM)
-            if log_fn:
-                log_fn(f"Cleaned up orphaned sandbox PID {pid} from previous interrupted run.")
+            _kill_pg(pid, log_fn, "orphaned sandbox/build")
     except Exception:
         pass
     PID_FILE.unlink(missing_ok=True)
@@ -451,7 +473,15 @@ def _lookup_model_intel(mid, cat_models, hf_cache):
 
 def build_benchmark_report():
     """Return Quick Breakdown, Extensive Matrix, and Chart-ready rows with intelligence & HF metrics."""
-    tuned = json.loads(TUNED_PATH.read_text(encoding="utf-8")) if TUNED_PATH.exists() else {}
+    tuned = {}
+    if TUNED_PATH.exists():
+        try:
+            raw_t = TUNED_PATH.read_text(encoding="utf-8").lstrip()
+            tuned, _ = json.JSONDecoder().raw_decode(raw_t)
+            if not isinstance(tuned, dict):
+                tuned = {}
+        except Exception:
+            tuned = {}
     cat_models = load_catalog().get("models", [])
     hf_cache = json.loads(HF_CACHE_PATH.read_text(encoding="utf-8")) if HF_CACHE_PATH.exists() else {}
     rows = []
@@ -553,6 +583,7 @@ class WizardRunner:
         self.lock = threading.Lock()
         self.busy = False
         self.cancel_ev = threading.Event()
+        self.active_proc = None
         self.phase = "Idle"
         self.pct = 0.0
         self.logs = deque(maxlen=300)
@@ -565,8 +596,13 @@ class WizardRunner:
 
     def cancel(self):
         self.cancel_ev.set()
+        with self.lock:
+            p = self.active_proc
+            self.active_proc = None
+        if p is not None and p.poll() is None:
+            _kill_pg(p.pid, self.log, "wizard subprocess")
         cleanup_orphan_pid(self.log)
-        self.log("Cancellation requested — checkpoint saved for later resume.")
+        self.log("Cancellation requested — entire process group stopped and checkpoint saved.")
 
     def start(self, req, resume=False):
         with self.lock:
@@ -642,9 +678,32 @@ class WizardRunner:
                     if not tc["can_build_cuda"]:
                         raise RuntimeError(f"Missing build tools {tc['missing']}. Install: {tc['install_hint']}")
                     build_dir.mkdir(parents=True, exist_ok=True)
+                    def _run_pg(cmd_list, cwd_dir=None, desc="step"):
+                        if self.cancel_ev.is_set():
+                            raise InterruptedError(f"Cancelled before {desc}")
+                        p = subprocess.Popen(cmd_list, cwd=cwd_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                        PID_FILE.write_text(str(p.pid), encoding="utf-8")
+                        with self.lock:
+                            self.active_proc = p
+                        try:
+                            for ln in iter(p.stdout.readline, ""):
+                                if self.cancel_ev.is_set():
+                                    _kill_pg(p.pid, self.log, desc)
+                                    raise InterruptedError(f"Cancelled during {desc}")
+                                if ln.strip() and ("[" in ln or "error" in ln.lower() or "warning" in ln.lower() or "Configuring" in ln or "Built target" in ln):
+                                    self.log(ln.rstrip())
+                            rc = p.wait()
+                            if rc != 0:
+                                raise RuntimeError(f"{desc} exited rc={rc}")
+                        finally:
+                            with self.lock:
+                                if self.active_proc is p:
+                                    self.active_proc = None
+                            PID_FILE.unlink(missing_ok=True)
+
                     if not repo_dir.exists():
                         self.log(f"Cloning {eng['repo']} (branch {eng['branch']})...")
-                        subprocess.run(["git", "clone", "--depth", "1", "-b", eng["branch"], eng["repo"], str(repo_dir)], check=True)
+                        _run_pg(["git", "clone", "--depth", "1", "-b", eng["branch"], eng["repo"], str(repo_dir)], desc="git clone")
                     arches = detect_cuda_arches()
                     self.log(f"Configuring CMake (CUDA arch={arches})...")
                     cm = [
@@ -652,10 +711,13 @@ class WizardRunner:
                         "-DGGML_CUDA=ON", "-DGGML_NATIVE=ON",
                         f"-DCMAKE_CUDA_ARCHITECTURES={arches}", "-DLLAMA_BUILD_TESTS=OFF",
                     ] + list(eng.get("extra_cmake") or [])
-                    subprocess.run(cm, cwd=repo_dir, check=True)
-                    jobs = str(max(2, (os.cpu_count() or 4) - 2))
-                    self.log(f"Compiling {eng['cmake_target']} (-j {jobs}, nice -n 10)...")
-                    subprocess.run(["nice", "-n", "10", "cmake", "--build", "build", "--config", "Release", "--target", eng["cmake_target"], "-j", jobs], cwd=repo_dir, check=True)
+                    _run_pg(cm, cwd_dir=repo_dir, desc="cmake configure")
+                    phys_est = max(2, (os.cpu_count() or 4) // 2)
+                    max_safe_jobs = max(2, phys_est - 2)
+                    req_jobs = int(req.get("build_threads") or max_safe_jobs)
+                    jobs = str(max(2, min(req_jobs, max(2, phys_est))))
+                    self.log(f"Compiling {eng['cmake_target']} (-j {jobs}, nice -n 10, desktop-safe cap)...")
+                    _run_pg(["nice", "-n", "10", "cmake", "--build", "build", "--config", "Release", "--target", eng["cmake_target"], "-j", jobs], cwd_dir=repo_dir, desc="engine build")
                     mark("engine_build")
                 st["binary"] = bin_path
                 self._save_state(st)
@@ -749,11 +811,12 @@ class WizardRunner:
                     ]
                     if mm_dest and by_id.get(mid, {}).get("supports_vision", False):
                         cmd.extend(["--mmproj", mm_dest])
-                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                    with self.lock: self.active_proc = p
                     PID_FILE.write_text(str(p.pid), encoding="utf-8")
                     for ln in iter(p.stdout.readline, ""):
                         if self.cancel_ev.is_set():
-                            p.terminate()
+                            _kill_pg(p.pid, self.log, "wizard sweeper")
                             break
                         if ln.strip():
                             self.log(ln.rstrip())
@@ -788,91 +851,297 @@ class WizardRunner:
 
 
 class SingleBenchRunner:
-    """Runs moe_sweeper.py for one configured (model_id, ctx) target on demand."""
+    """Runs either a Quick 1-Pass Speed Test (exact plan from caller) OR targeted moe_sweeper.py, with instant os.killpg cancel."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.busy = False
+        self.cancel_ev = threading.Event()
+        self.active_proc = None
         self.phase = "Idle"
         self.target = ""
+        self.mode = "quick"
         self.logs = deque(maxlen=250)
         self.last_ok = None
+        self.last_metrics = None
 
     def log(self, msg):
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         with self.lock:
             self.logs.append(f"[{ts}] {msg}")
 
-    def start(self, model_id, ctx):
+    def cancel(self):
+        self.cancel_ev.set()
+        with self.lock:
+            p = self.active_proc
+            self.active_proc = None
+            was_busy = self.busy
+        if p is not None and p.poll() is None:
+            _kill_pg(p.pid, self.log, "benchmark process group")
+        cleanup_orphan_pid(self.log)
+        if was_busy:
+            self.log("Benchmark stopped by user.")
+            with self.lock:
+                self.phase = "Cancelled by user"
+                self.last_ok = False
+                self.busy = False
+
+    def start(self, model_id, ctx, engine="betelgeuse", mode="quick", plan_override=None):
         with self.lock:
             if self.busy:
                 return False, "A benchmark test is already running."
             cfg = hw.load_config()
             mmeta = (cfg.get("models") or {}).get(model_id)
             if not mmeta:
-                # Allow alias lookup from catalog -> config.local.json
-                cat_models = load_catalog().get("models", [])
-                for cm in cat_models:
+                for cm in load_catalog().get("models", []):
                     if cm["id"] == model_id or model_id in (cm.get("aliases") or []):
                         if cm["id"] in (cfg.get("models") or {}):
                             model_id = cm["id"]
                             mmeta = cfg["models"][model_id]
                             break
             if not mmeta:
-                return False, f"Model '{model_id}' is not in config.local.json."
+                return False, f"Model '{model_id}' is not configured in config.local.json."
             mpath = hw.expand(mmeta.get("model", ""))
             if not mpath or not Path(mpath).is_file():
                 return False, f"Model file not found: {mpath}"
-            bin_path = hw.expand((cfg.get("binaries") or {}).get("betelgeuse") or (cfg.get("binaries") or {}).get("stock") or "")
+            bins = cfg.get("binaries") or {}
+            bin_path = hw.expand(bins.get(engine) or bins.get("betelgeuse") or bins.get("stock") or "")
             if not bin_path or not Path(bin_path).is_file():
-                return False, f"Engine binary not found: {bin_path}"
+                return False, f"Engine binary '{engine}' not found: {bin_path}"
             ctx_val = max(32768, min(1048576, int(ctx or 131072)))
+            mode_val = "sweep" if mode == "sweep" else "quick"
             self.busy = True
-            self.target = f"{model_id} @ {ctx_val//1024}K"
-            self.phase = f"Running {self.target}..."
+            self.cancel_ev.clear()
+            self.mode = mode_val
+            self.target = f"{model_id} [{engine}] @ {ctx_val//1024}K ({'1-pass quick' if mode_val=='quick' else 'auto-sweep'})"
+            self.phase = f"Starting {self.target}..."
             self.last_ok = None
+            self.last_metrics = None
             self.logs.clear()
-        threading.Thread(target=self._run, args=(bin_path, mpath, model_id, mmeta, ctx_val), daemon=True).start()
+        fn = self._run_quick if mode_val == "quick" else self._run_sweep
+        threading.Thread(target=fn, args=(bin_path, mpath, model_id, mmeta, ctx_val, engine, plan_override), daemon=True).start()
         return True, f"Started {self.target}"
 
-    def _run(self, bin_path, mpath, model_id, mmeta, ctx_val):
+    def _run_quick(self, bin_path, mpath, model_id, mmeta, ctx_val, engine, plan):
+        p = None
         try:
-            self.log(f"Starting targeted auto-tune for {model_id} @ {ctx_val:,} tokens...")
-            tier_map = {32768: "32k", 65536: "64k", 131072: "131072", 262144: "262144", 524288: "512k", 1048576: "1m"}
-            tier_arg = tier_map.get(ctx_val, str(ctx_val))
+            cfg = hw.load_config()
+            port = int(cfg.get("sandbox_port", 18099))
+            if not plan:
+                raise RuntimeError("Missing resolved plan for quick test.")
+            self.log(f"QUICK 1-PASS TEST on :{port} — {model_id} [{engine}] @ {ctx_val:,} ctx (kv={plan['kv']}/{plan['kv_v']}, nc={plan['ncmoe']}, cache={plan['cache_mib']}M, load={plan['load_mode'] or 'default'})")
+            env = os.environ.copy()
+            if plan.get("cuda_visible_devices"):
+                env["CUDA_VISIBLE_DEVICES"] = plan["cuda_visible_devices"]
+            if plan.get("layer_major") and plan.get("caps", {}).get("is_betelgeuse"):
+                env["BEL_LAYER_MAJOR"] = "1"
+                env["BEL_MTMD_KEEP_PREFILL"] = "1"
+
+            cmd = [
+                bin_path, "--host", "127.0.0.1", "--port", str(port), "--no-webui",
+                "-m", mpath, "-ngl", "999", "--main-gpu", "0", "-fa", "on",
+                "-t", str(plan.get("threads", hw.recommended_threads(True))),
+                "-tb", str(plan.get("threads", hw.recommended_threads(True))),
+                "-c", str(ctx_val), "-ctk", plan["kv"], "-ctv", plan["kv_v"],
+                "-b", str(plan["batch"]), "-ub", str(plan["ubatch"]),
+                "--jinja", "-ot", plan["override_tensor"],
+                "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0",
+            ]
+            if plan.get("lora"):
+                cmd.extend(["--lora", plan["lora"]])
+            if plan.get("caps", {}).get("load_mode") and plan.get("load_mode"):
+                cmd.extend(["--load-mode", plan["load_mode"]])
+            if plan.get("caps", {}).get("lazy_mode"):
+                cmd.extend(["--lazy-mode", "on"])
+            if plan.get("split_parts"):
+                cmd.extend(["--split-mode", "layer", "--tensor-split", ",".join(f"{x:.2f}" for x in plan["split_parts"])])
+            else:
+                cmd.extend(["--split-mode", "none"])
+            if plan.get("cache_mib", 0) > 0 and plan.get("caps", {}).get("moe_cache"):
+                cmd.extend(["--moe-cache-mib", str(plan["cache_mib"]), "--moe-cache-cpu-share", "0.60"])
+            if plan.get("pub", 0) > 0 and plan.get("caps", {}).get("prefill_ubatch"):
+                cmd.extend(["--prefill-min-tokens", "4096", "--prefill-ubatch", str(plan["pub"])])
+            if plan.get("kv_host_mib", 0) > 0 and plan.get("caps", {}).get("kv_host"):
+                cmd.extend(["--kv-host-mib", str(plan["kv_host_mib"]), "--kv-hot-mib", "96", "--cache-ram", "0"])
+                if plan.get("caps", {}).get("fit"):
+                    cmd.extend(["--fit", "off"])
+            if plan.get("mtp"):
+                cmd.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
+                if plan.get("caps", {}).get("spec_probabilistic"):
+                    cmd.extend(["--spec-draft-sampling", "probabilistic", "--spec-draft-p-min", "0"])
+                if plan.get("caps", {}).get("draft_kv_types"):
+                    cmd.extend(["-ctkd", "q4_0", "-ctvd", "q4_0"])
+            if plan.get("mmproj"):
+                cmd.extend(["--mmproj", plan["mmproj"]])
+                if str(plan.get("mmproj_dev", "")).startswith("CUDA"):
+                    cmd.append("--mmproj-offload")
+                    if plan.get("caps", {}).get("mmproj_device"):
+                        cmd.extend(["--mmproj-device", plan["mmproj_dev"]])
+                else:
+                    cmd.append("--no-mmproj-offload")
+                if plan.get("image_max_tokens", 0) > 0 and plan.get("caps", {}).get("image_max_tokens"):
+                    cmd.extend(["--image-max-tokens", str(plan["image_max_tokens"])])
+
+            log_buf = deque(maxlen=40)
+            t_load = time.monotonic()
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
+            PID_FILE.write_text(str(p.pid), encoding="utf-8")
+            with self.lock:
+                self.active_proc = p
+                self.phase = f"Loading {self.target}..."
+
+            def _drain():
+                for ln in iter(p.stdout.readline, ""):
+                    s = ln.rstrip()
+                    if s:
+                        log_buf.append(s)
+                        if any(k in s for k in ("prefill_layer_major:", "prompt eval", "eval time", "draft acceptance", "failed to allocate", "out of memory", "ERROR")):
+                            self.log(s)
+            threading.Thread(target=_drain, daemon=True).start()
+
+            base = f"http://127.0.0.1:{port}"
+            ready = False
+            while time.monotonic() - t_load < 180:
+                if self.cancel_ev.is_set():
+                    raise InterruptedError("Cancelled during model load")
+                if p.poll() is not None:
+                    raise RuntimeError("Server exited early: " + " | ".join(list(log_buf)[-4:]))
+                try:
+                    with urllib.request.urlopen(f"{base}/health", timeout=2) as r:
+                        if json.loads(r.read().decode()).get("status") == "ok":
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.5)
+            if not ready:
+                raise RuntimeError("Timed out waiting for sandbox server /health")
+            load_s = round(time.monotonic() - t_load, 1)
+            self.log(f"Loaded in {load_s}s! Running ~8K prefill + needle recall + decode test...")
+
+            with self.lock:
+                self.phase = f"Measuring {self.target}..."
+            needle = "ORBIT-7429-FLINT"
+            prompt_8k = "\n".join(
+                f"log_{i:04d}: node={(i*17)%997} val={(i*31)%811} state=ok" + (f" [NEEDLE={needle}]" if i == 150 else "")
+                for i in range(320)
+            ) + "\n\nExtract the exact NEEDLE value and write a 120-word technical note explaining how KV caching avoids recomputing prompts."
+            req = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "messages": [{"role": "user", "content": prompt_8k}],
+                    "max_tokens": 220, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 42,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=240) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            if self.cancel_ev.is_set():
+                raise InterruptedError("Cancelled")
+
+            tm = res.get("timings") or {}
+            ch = (res.get("choices") or [{}])[0].get("message", {})
+            txt = ((ch.get("content") or "") + " " + (ch.get("reasoning_content") or "")).strip()
+            recall = needle in txt
+            pp_tps = round(float(tm.get("prompt_per_second") or 0.0), 1)
+            dec_tps = round(float(tm.get("predicted_per_second") or 0.0), 1)
+            pm = hw.read_proc_memory(p.pid)
+            gpus = hw.detect_gpus()
+            order = plan.get("gpu_order") or [g["index"] for g in gpus]
+            by_idx = {g["index"]: g["free_mib"] for g in gpus}
+            g0_free = by_idx.get(order[0], "") if len(order) >= 1 else ""
+            g1_free = by_idx.get(order[1], "") if len(order) >= 2 else ""
+
+            # Atomically persist result into tuned_tiers.json
+            tuned = {}
+            if TUNED_PATH.exists():
+                try:
+                    tuned, _ = json.JSONDecoder().raw_decode(TUNED_PATH.read_text(encoding="utf-8").lstrip())
+                except Exception:
+                    tuned = {}
+            tkey = f"{model_id}:{ctx_val}"
+            tuned[tkey] = {
+                "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "model_key": model_id, "ctx": ctx_val,
+                "config": {
+                    "engine": engine, "topology": plan.get("topology", ""), "ctx": ctx_val,
+                    "kv": plan["kv"], "kv_v": plan["kv_v"], "batch": plan["batch"], "ubatch": plan["ubatch"],
+                    "ncmoe": plan["ncmoe"], "cache": plan["cache_mib"], "pub": plan["pub"],
+                    "kv_host_mib": plan["kv_host_mib"], "load_mode": plan["load_mode"],
+                    "mtp": plan["mtp"], "mmproj_dev": plan["mmproj_dev"],
+                    "split_parts": plan.get("split_parts") or [],
+                },
+                "pp_tps": pp_tps, "dec_tps": dec_tps, "proc_swap_mb": pm["swap_mb"],
+                "gpu0_free_mib": g0_free, "gpu1_free_mib": g1_free, "recall": recall,
+            }
+            atomic_write_json(TUNED_PATH, tuned, chmod_600=True)
+            summary = f"DONE! {model_id} [{engine}] @ {ctx_val//1024}K -> PP={pp_tps} t/s | TG={dec_tps} t/s | Swap={pm['swap_mb']}M | Free={g0_free}/{g1_free}M | Recall={recall}"
+            self.log(summary)
+            with self.lock:
+                self.last_ok = True
+                self.last_metrics = tuned[tkey]
+                self.phase = summary
+                self.busy = False
+        except Exception as ex:
+            self.log(f"STOPPED: {ex}")
+            with self.lock:
+                self.last_ok = False
+                self.phase = f"Stopped: {ex}"
+                self.busy = False
+        finally:
+            if p is not None and p.poll() is None:
+                _kill_pg(p.pid, None, "quick-test sandbox")
+            with self.lock:
+                if self.active_proc is p:
+                    self.active_proc = None
+            PID_FILE.unlink(missing_ok=True)
+
+    def _run_sweep(self, bin_path, mpath, model_id, mmeta, ctx_val, engine, _plan):
+        p = None
+        try:
+            self.log(f"Starting multi-candidate auto-sweep for {model_id} [{engine}] @ {ctx_val:,} tokens...")
             cmd = [
                 sys.executable, str(ROOT_DIR / "moe_sweeper.py"),
                 "--binary", bin_path, "--model", mpath, "--model-id", model_id,
-                "--tiers", tier_arg,
+                "--tiers", str(ctx_val),
             ]
             mm = hw.expand(mmeta.get("mmproj", ""))
             if mm and Path(mm).is_file():
                 cmd.extend(["--mmproj", mm])
-            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             PID_FILE.write_text(str(p.pid), encoding="utf-8")
+            with self.lock:
+                self.active_proc = p
             for ln in iter(p.stdout.readline, ""):
+                if self.cancel_ev.is_set():
+                    _kill_pg(p.pid, self.log, "auto-sweep")
+                    raise InterruptedError("Sweep cancelled by user")
                 if ln.strip():
                     self.log(ln.rstrip())
             rc = p.wait()
-            PID_FILE.unlink(missing_ok=True)
             if rc != 0:
-                raise RuntimeError(f"Benchmark exited with status {rc}")
+                raise RuntimeError(f"Auto-sweep exited with status {rc}")
             with self.lock:
                 self.last_ok = True
-                self.phase = f"Done: {self.target} saved to tuned_tiers.json"
+                self.phase = f"Done: {self.target} saved"
                 self.busy = False
-            self.log("Benchmark complete! Refreshing chart & cards.")
+            self.log("Sweep complete! Refreshing chart & cards.")
         except Exception as ex:
             with self.lock:
                 self.last_ok = False
-                self.phase = f"Failed: {ex}"
+                self.phase = f"Stopped: {ex}"
                 self.busy = False
-            self.log(f"ERROR: {ex}")
+            self.log(f"STOPPED: {ex}")
+        finally:
+            if p is not None and p.poll() is None:
+                _kill_pg(p.pid, None, "auto-sweep")
+            with self.lock:
+                if self.active_proc is p:
+                    self.active_proc = None
+            PID_FILE.unlink(missing_ok=True)
 
     def snapshot(self):
         with self.lock:
-            return {"busy": self.busy, "target": self.target, "phase": self.phase, "last_ok": self.last_ok, "logs": list(self.logs)}
-
+            return {"busy": self.busy, "target": self.target, "mode": self.mode, "phase": self.phase, "last_ok": self.last_ok, "last_metrics": self.last_metrics, "logs": list(self.logs)}
 
 BENCH = SingleBenchRunner()
 

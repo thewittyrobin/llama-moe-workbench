@@ -877,6 +877,10 @@ def kill_all_and_freeze(freeze_proxy=True, kill_agents=True):
     def _abort_sockets():
         if kill_agents:
             n_aborted[0] = TAP.abort_all_connections()
+        try: wiz.WIZARD.cancel()
+        except Exception: pass
+        try: wiz.BENCH.cancel()
+        except Exception: pass
 
     def _stop_router():
         for pid in reversed(pids):
@@ -1249,7 +1253,9 @@ class ControlWorker:
                                     td[tk]["config"]["split_parts"] = list(plan["split_parts"])
                                     changed_td = True
                             if changed_td:
-                                TUNED_PATH.write_text(json.dumps(td, indent=2) + "\n", encoding="utf-8")
+                                _tmp_td = TUNED_PATH.with_suffix(".json.tmp")
+                                _tmp_td.write_text(json.dumps(td, indent=2) + "\n", encoding="utf-8")
+                                os.replace(_tmp_td, TUNED_PATH)
                         except Exception:
                             pass
                     self.log(f"SUCCESS! {plan['model_id']} LIVE @ {plan['ctx']:,} ({plan['kv']}/{plan['kv_v']}) | Sanity={st['decode_tps']} t/s")
@@ -2485,6 +2491,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <button class="primary" id="btn-apply" style="width:100%;padding:12px;margin-top:8px;font-size:14px" onclick="applyConfig()" data-tip="Writes the config, measures live free VRAM, starts the model, automatically retries if VRAM is tight, and runs a quick sanity check.">⚡ Auto-Configure &amp; Start Server</button>
+    <div style="display:flex;gap:7px;margin-top:7px">
+      <button id="btn-quick-test" style="flex:1" onclick="runQuickSelectedTest()" data-tip="Runs ONE fast isolated speed test (~30–45s) using your exact selected Model, Engine, and Context size (e.g. 512K) on the sandbox port — no compiling, no multi-candidate sweep. Saves directly to Benchmark Results.">⏱ Quick Test Selected</button>
+      <button class="danger" id="btn-stop-test-ctrl" onclick="stopBenchTest()" style="display:none" data-tip="Immediately kills the entire active Quick Test / Auto-Sweep process group.">■ Stop Test</button>
+    </div>
     <div id="phase-easy" class="hint easy-only" style="margin-top:8px;text-align:center;color:var(--am)">Ready</div>
 
     <div class="endpoint-box" data-tip="Paste this URL as the OpenAI-compatible Base URL in any client app (API key blank). Routing through this Tap Proxy lets the Live Monitor show thoughts & screenshots.">
@@ -2620,7 +2630,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="bchart-sel" id="bchart-sel"></div>
       </div>
 
-      <div id="bench-run-bar" class="warn-banner" style="margin:0 0 10px;display:none"><div id="bench-run-phase"></div><div class="log-box" id="bench-run-log" style="margin-top:6px;height:120px"></div></div>
+      <div class="card" style="background:#101624;border-color:#2b3b5e;margin-bottom:12px;padding:12px" data-tip="Pick the exact Model, Engine, Context Window, and Test Mode you want to benchmark — Quick 1-Pass takes ~30–45s with no compiling or multi-candidate looping.">
+        <div class="flex-between" style="margin-bottom:8px">
+          <strong style="font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:#9bc0ff">Run Targeted Test (Exact Model · Engine · Context)</strong>
+          <button class="danger" id="btn-stop-test-res" onclick="stopBenchTest()" style="display:none;padding:4px 10px;font-size:12px" data-tip="Immediately kills the entire active test/sweep process group.">■ Stop Test</button>
+        </div>
+        <div style="display:grid;grid-template-columns:2fr 1.2fr 1fr 1.3fr auto;gap:8px;align-items:end">
+          <div><label>Model</label><select id="t-model" data-tip="Choose which configured model to test (no re-downloading)."></select></div>
+          <div><label>Engine</label><select id="t-engine" data-tip="Choose which configured server binary to benchmark."></select></div>
+          <div><label>Context</label><select id="t-ctx" data-tip="Exact context length to test (32K up to 1M)."><option value="32768">32K</option><option value="65536">64K</option><option value="131072">128K</option><option value="262144" selected>256K</option><option value="524288">512K</option><option value="1048576">1M</option></select></div>
+          <div><label>Mode</label><select id="t-mode" data-tip="Quick 1-Pass runs ONE exact test (~30–45s) and saves it. Multi-Candidate Auto-Sweep searches multiple VRAM/split combos (5–15 min)."><option value="quick" selected>Quick 1-Pass (~30s)</option><option value="sweep">Full Auto-Sweep</option></select></div>
+          <button class="primary" id="btn-launch-test" onclick="launchCustomTest()" style="height:36px" data-tip="Launch the exact selected test on the isolated sandbox port.">▶ Run</button>
+        </div>
+      </div>
+      <div id="bench-run-bar" class="warn-banner" style="margin:0 0 10px;display:none"><div class="flex-between"><span id="bench-run-phase"></span><button class="danger" onclick="stopBenchTest()" style="padding:3px 9px;font-size:11.5px" data-tip="Stop the active test immediately (process-group kill).">■ Stop Test</button></div><div class="log-box" id="bench-run-log" style="margin-top:6px;height:140px"></div></div>
       <div class="easy-only">
         <div class="mcard-grid" id="res-quick"></div>
       </div>
@@ -3577,6 +3600,11 @@ async function init(){
   const opts = Object.entries(s.models_cfg||{}).map(([k,v])=>`<option value="${esc(k)}">${esc(v.label||k)}</option>`);
   opts.push('<option value="__custom__">Custom GGUF Path...</option>');
   sel.innerHTML = opts.join('');
+  const tm = document.getElementById('t-model');
+  if(tm) tm.innerHTML = Object.entries(s.models_cfg||{}).map(([k,v])=>`<option value="${esc(k)}">${esc(v.label||k)}</option>`).join('');
+  const te = document.getElementById('t-engine');
+  const bins = Object.keys(s.binaries_cfg || {});
+  if(te) te.innerHTML = (bins.length ? bins : ['betelgeuse','stock']).map(k=>`<option value="${esc(k)}">${esc(k)}</option>`).join('');
   document.querySelectorAll('.ctx-btn').forEach(b=>b.onclick=()=>{ selectCtx(Number(b.dataset.ctx)); refreshPlan(); });
   document.querySelectorAll('select,input').forEach(e=>e.addEventListener('input', refreshPlan));
   refreshPlan(); poll(); pollMonitor(); setInterval(poll, 2000);
@@ -3610,6 +3638,13 @@ BuildTools: git=${r.toolchain.tools.git?'✓':'✗'} cmake=${r.toolchain.tools.c
     document.getElementById('wiz-resume-txt').innerHTML = `<strong>Interrupted setup found</strong> (${r.resumable.done_steps}/${r.resumable.total_steps} steps done, phase: <code>${esc(r.resumable.phase)}</code>).`;
   } else { rb.style.display='none'; }
   document.getElementById('btn-autostart').textContent = r.autostart_installed ? '✓ Login Auto-Start Enabled' : '⚙ Auto-Start on Login';
+  const exBins = Object.entries(r.existing_binaries || {});
+  if(exBins.length){
+    const engSel = document.getElementById('w-eng');
+    if(engSel && !engSel.dataset.autoSet){ engSel.value = 'existing'; engSel.dataset.autoSet = '1'; }
+    const wb2 = document.getElementById('wiz-warns');
+    if(wb2 && !wb2.textContent){ wb2.style.display='block'; wb2.textContent = 'Existing engine binary detected (' + exBins.map(([k,v])=>k).join(', ') + ') — defaulted to reuse it (no recompile needed).'; }
+  }
 
   const box = document.getElementById('wiz-models');
   box.innerHTML = (r.models||[]).map(m => {
@@ -3711,23 +3746,55 @@ function toggleBenchLabels(){
   renderBenchChart();
 }
 
-async function runTargetedTest(modelId, ctx){
-  if(!confirm(`Run live benchmark test for ${modelId} @ ${Math.round(ctx/1024)}K?\n\nHeads up: this uses high GPU VRAM/compute for ~5–10 minutes on a temporary test port (:18099). Make sure no heavy job is running on the GPUs first.`)) return;
-  const r = await api('/api/benchmarks/run-test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model_id: modelId, ctx})});
+async function runQuickSelectedTest(){
+  const req = getReq();
+  if(req.model_id === '__custom__'){ alert('Use Auto-Configure & Start for custom GGUF paths, or add it to config.local.json.'); return; }
+  if(!confirm(`Quick 1-Pass Test: ${req.model_id} [${req.engine}] @ ${Math.round(req.ctx/1024)}K?\n\nRuns ONE fast pass (~30–45s, zero compiling, zero multi-candidate sweep) on the sandbox port and saves to Benchmark Results.`)) return;
+  const r = await api('/api/benchmarks/run-test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model_id:req.model_id, ctx:req.ctx, engine:req.engine, mode:'quick', plan_req:req})});
+  if(!r.ok){ alert(r.error || 'Could not start quick test'); return; }
+  showTab('res'); pollBenchRun();
+}
+async function launchCustomTest(){
+  const mid = document.getElementById('t-model').value;
+  const eng = document.getElementById('t-engine').value;
+  const ctx = Number(document.getElementById('t-ctx').value);
+  const mode = document.getElementById('t-mode').value;
+  const desc = mode === 'quick' ? 'ONE fast pass (~30–45s)' : 'multi-candidate auto-sweep (5–15 min)';
+  if(!confirm(`Run ${desc} for ${mid} [${eng}] @ ${Math.round(ctx/1024)}K?\n\nUses GPU VRAM/compute on the sandbox port. Click ■ Stop Test anytime for instant stop.`)) return;
+  const r = await api('/api/benchmarks/run-test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model_id:mid, ctx, engine:eng, mode})});
   if(!r.ok){ alert(r.error || 'Could not start test'); return; }
+  pollBenchRun();
+}
+async function runTargetedTest(modelId, ctx){
+  const eng = (document.getElementById('t-engine') && document.getElementById('t-engine').value) || 'betelgeuse';
+  if(!confirm(`Run Quick 1-Pass test for ${modelId} [${eng}] @ ${Math.round(ctx/1024)}K?\n\nTakes ~30–45s on the sandbox port (click ■ Stop Test anytime to cancel immediately).`)) return;
+  const r = await api('/api/benchmarks/run-test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({model_id: modelId, ctx, engine: eng, mode: 'quick'})});
+  if(!r.ok){ alert(r.error || 'Could not start test'); return; }
+  pollBenchRun();
+}
+async function stopBenchTest(){
+  await api('/api/benchmarks/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
   pollBenchRun();
 }
 async function pollBenchRun(){
   try{
     const s = await api('/api/benchmarks/run-status');
     const bar = document.getElementById('bench-run-bar');
+    const sc = document.getElementById('btn-stop-test-ctrl');
+    const sr = document.getElementById('btn-stop-test-res');
+    const lb = document.getElementById('btn-launch-test');
+    const qb = document.getElementById('btn-quick-test');
+    if(sc) sc.style.display = s.busy ? 'inline-flex' : 'none';
+    if(sr) sr.style.display = s.busy ? 'inline-flex' : 'none';
+    if(lb) lb.disabled = !!s.busy;
+    if(qb) qb.disabled = !!s.busy;
     if(s.busy || (s.logs && s.logs.length)){
       bar.style.display = 'block';
       document.getElementById('bench-run-phase').textContent = s.phase;
       updatePaneText(document.getElementById('bench-run-log'), (s.logs||[]).join('\n'));
     }
     if(s.busy){
-      setTimeout(pollBenchRun, 1500);
+      setTimeout(pollBenchRun, 1000);
     } else if(s.last_ok === true){
       loadBenchmarks();
     }
@@ -4020,7 +4087,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({
                 "service": ROUTER.status(), "service_info": ROUTER.service_info(),
                 "gpus": _gpus, "gpu_error": _gerr, "mem": hw.read_system_memory(),
-                "models": get_router_models(), "models_cfg": CFG["models"],
+                "models": get_router_models(), "models_cfg": CFG["models"], "binaries_cfg": {k:v for k,v in (CFG.get("binaries") or {}).items() if v and Path(hw.expand(v)).is_file()},
                 "worker": WORKER.snapshot(), "frozen": TAP.frozen, "router_logs": ROUTER.tail_logs(90) if want_logs else "",
             })
         elif u.path == "/api/traces":
@@ -4144,8 +4211,17 @@ class Handler(BaseHTTPRequestHandler):
             if is_router_busy():
                 self._json({"ok": False, "error": "Active router slot is currently busy — stop or wait for it to finish before benchmarking."})
             else:
-                ok, msg = wiz.BENCH.start(str(body.get("model_id","")), body.get("ctx", 131072))
+                mid = str(body.get("model_id", ""))
+                ctx_v = int(body.get("ctx", 131072))
+                eng = str(body.get("engine", "betelgeuse"))
+                mode = str(body.get("mode", "quick"))
+                plan_req = body.get("plan_req") or {"model_id": mid, "ctx": ctx_v, "engine": eng, "vision_mode": "auto", "parallel": 1, "layer_major": True, "moe_cache": True, "mtp": True}
+                plan_obj = resolve_plan(plan_req) if mode == "quick" else None
+                ok, msg = wiz.BENCH.start(mid, ctx_v, engine=eng, mode=mode, plan_override=plan_obj)
                 self._json({"ok": ok, "error": "" if ok else msg, "message": msg if ok else ""})
+        elif p == "/api/benchmarks/cancel":
+            wiz.BENCH.cancel()
+            self._json({"ok": True})
         elif p == "/api/benchmarks/fetch-hf":
             self._json(wiz.fetch_hf_metrics())
         elif p == "/api/autostart":
