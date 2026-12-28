@@ -26,6 +26,7 @@ import hmac
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -193,8 +194,6 @@ class RouterManager:
                 "--models-max", "1", "--host", ROUTER_HOST,
                 "--port", str(ROUTER_PORT), "--no-webui",
             ]
-            if shutil.which("nice"):
-                cmd = ["nice", "-n", "10"] + cmd
             self.last_cmd = cmd
             self.last_env = env
         if not self.last_cmd:
@@ -517,7 +516,7 @@ def resolve_plan(req, live_gpus=None):
         except Exception:
             pass
 
-    # Live-VRAM deficit adjustment: account for active external GPU load (ComfyUI, games, browsers)
+    # Live-VRAM deficit adjustment: account for active external GPU load (other GPU apps, games, browsers)
     # so stale idle tuned_tiers.json settings never cause avoidable Attempt-1 OOMs!
     if gpus and topo.get("order"):
         by_idx = {g["index"]: g for g in gpus}
@@ -705,7 +704,7 @@ def write_plan_files(plan):
             "[Service]\nType=simple\n"
             f"{env_lines}"
             f"ExecStart={plan['binary']} --models-preset {INI_PATH} --models-max 1 --host {ROUTER_HOST} --port {ROUTER_PORT} --no-webui\n"
-            "Nice=10\nRestart=always\nRestartSec=3\n\n"
+            "Nice=0\n" + ("MemorySwapMax=0\n" if hw.read_system_memory().get("ram_total_mb", 0) >= 24576 else "") + "Restart=always\nRestartSec=3\n\n"
             "[Install]\nWantedBy=default.target\n",
             encoding="utf-8",
         )
@@ -806,6 +805,123 @@ def write_plan_files(plan):
     lines = _upsert_ini_section(lines, model_id, m_upd, m_rem)
     INI_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
     _chmod_600(INI_PATH)
+
+def _get_router_pid_tree():
+    """Dynamically discover THIS managed router's MainPID and all descendant PIDs (zero hardcoded names)."""
+    main_pid = None
+    if use_systemd():
+        try:
+            out = subprocess.run(
+                ["systemctl", "--user", "show", "-p", "MainPID", "--value", SERVICE_NAME],
+                capture_output=True, text=True, timeout=3, check=False,
+            ).stdout.strip()
+            if out.isdigit() and int(out) > 0:
+                main_pid = int(out)
+        except Exception:
+            pass
+    else:
+        with ROUTER.lock:
+            if ROUTER.proc and ROUTER.proc.poll() is None:
+                main_pid = int(ROUTER.proc.pid)
+
+    if not main_pid:
+        return []
+
+    # BFS through /proc/<pid>/task/*/children (falls back to pgrep -P) to capture exact child tree
+    seen, stack = [], [main_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.append(pid)
+        kids = []
+        try:
+            for ch_f in Path(f"/proc/{pid}/task").glob("*/children"):
+                kids.extend(int(x) for x in ch_f.read_text(encoding="utf-8", errors="ignore").split() if x.isdigit())
+        except Exception:
+            pass
+        if not kids:
+            try:
+                out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=2, check=False).stdout
+                kids = [int(x) for x in out.split() if x.isdigit()]
+            except Exception:
+                pass
+        for k in kids:
+            if k not in seen:
+                stack.append(k)
+    return seen
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_all_and_freeze(freeze_proxy=True, kill_agents=True):
+    """Universal emergency stop: freeze Tap Proxy, abort all active upstream sockets, and stop/kill only our router PID tree."""
+    notes = []
+    # 1. Freeze immediately (0ms): blocks all new inference traffic & auto-heal
+    if freeze_proxy:
+        TAP.set_frozen(True)
+        notes.append("Proxy frozen")
+
+    # 2. Snapshot exact managed router PID tree before stopping
+    pids = _get_router_pid_tree()
+
+    # 3. Run socket aborts + child SIGTERM + service stop in PARALLEL (no blocking sleep before stopping GPU)
+    n_aborted = [0]
+    def _abort_sockets():
+        if kill_agents:
+            n_aborted[0] = TAP.abort_all_connections()
+
+    def _stop_router():
+        for pid in reversed(pids):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        try:
+            ROUTER.stop()
+        except Exception as ex:
+            notes.append(f"Router stop warning: {ex}")
+
+    t_sock = threading.Thread(target=_abort_sockets, daemon=True)
+    t_stop = threading.Thread(target=_stop_router, daemon=True)
+    t_sock.start(); t_stop.start()
+    t_sock.join(timeout=1.5)
+
+    # Brief grace window (~0.5s), then hard SIGKILL ONLY survivors from our exact discovered PID snapshot
+    deadline = time.monotonic() + 0.5
+    while pids and time.monotonic() < deadline:
+        if not any(_pid_alive(p) for p in pids):
+            break
+        time.sleep(0.05)
+
+    killed_hard = 0
+    for pid in reversed(pids):
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed_hard += 1
+            except OSError:
+                pass
+    t_stop.join(timeout=2.0)
+
+    if kill_agents:
+        notes.append(f"Aborted {n_aborted[0]} active stream(s)")
+    if pids:
+        notes.append(f"Stopped PIDs {pids}" + (f" (SIGKILL x{killed_hard})" if killed_hard else ""))
+    else:
+        notes.append("Router already stopped")
+
+    with WORKER.lock:
+        WORKER.phase = "FROZEN — stopped, aborted & unloaded" if freeze_proxy else "Stopped"
+    WORKER.log("FREEZE & KILL ALL: " + " | ".join(notes))
+    return notes
+
 
 def read_ini_prefs(model_id):
     """Read existing ctx, parallel, kv-unified, vision prefs from models.ini so auto-heal preserves user intent."""
@@ -955,6 +1071,8 @@ class ControlWorker:
 
     def auto_heal_sync(self, model_id, trigger_reason="Live VRAM OOM"):
         """Single-flight synchronous auto-heal invoked automatically by the :18088 Tap Proxy on load OOM."""
+        if TAP.frozen:
+            return False
         with self.heal_lock:
             # Another concurrent request may have just healed and loaded this model while we waited!
             cur = get_loaded_child_info().get("id")
@@ -1204,6 +1322,8 @@ class TapStore:
         self.trim_slack = 8      # allow +8 new images before advancing trim boundary (preserves KV cache!)
         self.pin_loaded_model = bool(CFG.get('pin_loaded_model', True))
         self.auto_heal_oom = bool(CFG.get('auto_heal_oom', True))
+        self.frozen = False
+        self.active_conns = set()
         self._pinned_cache = (0.0, None)
 
     def _store_data_url(self, url):
@@ -1255,6 +1375,40 @@ class TapStore:
         with self.lock:
             self.auto_heal_oom = bool(val)
             return self.auto_heal_oom
+
+    def set_frozen(self, val):
+        with self.lock:
+            self.frozen = bool(val)
+            return self.frozen
+
+    def register_conn(self, conn):
+        if conn is not None:
+            with self.lock:
+                self.active_conns.add(conn)
+
+    def unregister_conn(self, conn):
+        if conn is not None:
+            with self.lock:
+                self.active_conns.discard(conn)
+
+    def abort_all_connections(self):
+        with self.lock:
+            conns = list(self.active_conns)
+            self.active_conns.clear()
+        aborted = 0
+        for c in conns:
+            try:
+                sock = getattr(c, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                c.close()
+                aborted += 1
+            except Exception:
+                pass
+        return aborted
 
     def mark_healed(self, tid, msg="Auto-healed VRAM for live host state"):
         with self.lock:
@@ -1343,7 +1497,7 @@ class TapStore:
             self.paused = bool(val)
             return self.paused
 
-    def start_trace(self, path, req_obj, trimmed_images=0, rerouted_from=""):
+    def start_trace(self, path, req_obj, trimmed_images=0, rerouted_from="", client_hint=""):
         with self.lock:
             if self.paused:
                 return None
@@ -1388,11 +1542,15 @@ class TapStore:
         # Fingerprint app/KV stream by first non-empty system/user prefix
         prefix_raw = (parsed[0]["text"][:400] if parsed else "") + "|" + str(len(tools_obj))
         app_id = hashlib.sha1(prefix_raw.encode("utf-8", errors="ignore")).hexdigest()[:6]
-        pl = prefix_raw.lower()
-        app_lbl = ("OpenSky" if "opensky" in pl or "desktop" in pl or "x11" in pl
-                   else ("OpenCode" if "opencode" in pl
-                   else ("Cline" if "cline" in pl
-                   else f"Stream {app_id[:4]}")))
+        hint = re.sub(r"[^A-Za-z0-9._ /-]+", "", str(client_hint or "")).strip()[:28]
+        if hint:
+            app_lbl = hint
+        elif images_meta:
+            app_lbl = f"Vision {app_id[:4]}"
+        elif tools_obj:
+            app_lbl = f"Agent {app_id[:4]}"
+        else:
+            app_lbl = f"Client {app_id[:4]}"
         rec = {
             "id": tid, "path": path, "started_at": datetime.datetime.now().strftime("%H:%M:%S"),
             "t0": time.monotonic(), "ttft_s": None, "elapsed_s": 0.0, "status": "prefill",
@@ -1505,7 +1663,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "frozen": self.frozen, "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1588,6 +1746,9 @@ class TapProxyHandler(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(length) if length > 0 else b""
         is_chat = self.command == "POST" and ("/chat/completions" in self.path or "/completions" in self.path)
+        if is_chat and TAP.frozen:
+            self._reject(503, "LLM router is FROZEN by user (Freeze & Kill All active). Click Unfreeze in the control panel to resume.")
+            return
         tid, client_stream, upgraded, orig_model, send_body = None, False, False, "", body
         if is_chat and body:
             try:
@@ -1600,7 +1761,12 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                     rerouted_from = orig_model
                     req_obj["model"] = pinned_id
                 req_obj, trimmed_n = TAP.trim_old_images(req_obj)
-                tid = TAP.start_trace(self.path, req_obj, trimmed_images=trimmed_n, rerouted_from=rerouted_from)
+                raw_title = (self.headers.get("X-Title") or self.headers.get("X-Client-Name") or "").strip()
+                raw_ua = (self.headers.get("User-Agent") or "").strip().split(" ", 1)[0].split("/", 1)[0]
+                if raw_ua.lower() in ("mozilla", "python-urllib", "python-requests", "curl", "node", "undici", "aiohttp", "httpx", "openai"):
+                    raw_ua = ""
+                client_hint = raw_title or raw_ua
+                tid = TAP.start_trace(self.path, req_obj, trimmed_images=trimmed_n, rerouted_from=rerouted_from, client_hint=client_hint)
                 need_reencode = (trimmed_n > 0) or bool(rerouted_from)
                 if (not client_stream) and ("/chat/completions" in self.path) and req_obj.get("n", 1) == 1:
                     up = dict(req_obj); up["stream"] = True
@@ -1620,6 +1786,7 @@ class TapProxyHandler(BaseHTTPRequestHandler):
         try:
             def _open_upstream():
                 c = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=600)
+                TAP.register_conn(c)
                 c.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
                 return c, c.getresponse()
 
@@ -1737,6 +1904,7 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                 pass
         finally:
             if conn:
+                TAP.unregister_conn(conn)
                 try: conn.close()
                 except Exception: pass
 
@@ -1838,6 +2006,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   .live-hero{margin:10px 20px 0;padding:10px 15px;border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13.5px;border:1px solid #2d374e;background:#141a26;transition:all .2s ease}
   .live-hero.is-live{background:linear-gradient(90deg,#0f3524 0%,#12282a 100%);border-color:#10b981;box-shadow:0 0 18px rgba(16,185,129,.22)}
+  .live-hero.is-frozen{background:linear-gradient(90deg,#3d0f18 0%,#16263d 100%);border-color:#ef5350;box-shadow:0 0 20px rgba(239,83,80,.35)}
+  .live-hero.is-frozen .live-hero-dot{background:#ef5350;box-shadow:0 0 10px #ef5350}
+  .live-hero.is-frozen .live-badge{background:#ef5350;color:#fff}
   .live-hero.is-loading{background:linear-gradient(90deg,#3b2b0d 0%,#262014 100%);border-color:#f59e0b;box-shadow:0 0 18px rgba(245,158,11,.22)}
   .live-hero-dot{width:11px;height:11px;border-radius:50%;background:#64748b;flex-shrink:0}
   .live-hero.is-live .live-hero-dot{background:#34d399;box-shadow:0 0 10px #34d399}
@@ -1919,6 +2090,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
     <span class="cache-hit-pill" id="live-hero-cache" style="display:none" data-tip="Percentage of the latest turn's prompt served instantly from KV cache instead of re-reading from scratch."></span>
+    <button class="danger" id="live-hero-kill" onclick="freezeAndKillAll()" style="background:#991b1b;border-color:#ff6b6b;padding:4px 10px;font-size:12px" data-tip="Universal Emergency Stop: freezes the Tap Proxy so nothing can auto-restart the router, aborts all active proxy streams, and stops/unloads the managed router PID tree.">🛑 Freeze &amp; Kill All</button>
+    <button class="green" id="live-hero-unfreeze" onclick="unfreezeProxy()" style="display:none;padding:4px 10px;font-size:12px">▶ Unfreeze</button>
     <button class="green" id="live-hero-load" onclick="showTab('ctrl');document.getElementById('btn-apply').scrollIntoView({behavior:'smooth',block:'center'})" style="display:none;padding:4px 10px;font-size:12px">Load a Model</button>
   </div>
 </div>
@@ -1940,6 +2113,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button class="green" onclick="svcAction('start')" data-tip="Start the local AI router server using your active config.">▶ Start</button>
       <button onclick="svcAction('restart')" data-tip="Restart the router server cleanly (briefly interrupts any active chat).">↻ Restart</button>
       <button class="danger" onclick="svcAction('stop')" data-tip="Stop the router server and immediately free all GPU VRAM and RAM.">■ Stop</button>
+      <button class="danger" id="btn-freeze-kill" onclick="freezeAndKillAll()" style="background:#991b1b;border-color:#ff6b6b" data-tip="Universal Emergency Stop: freezes the Tap Proxy so nothing can auto-restart the router, aborts all active proxy streams, and stops/unloads the managed router PID tree to free GPU VRAM immediately.">🛑 Freeze &amp; Kill All</button>
+      <button class="green" id="btn-unfreeze" onclick="unfreezeProxy()" style="display:none" data-tip="Unfreeze the Tap Proxy so connected clients can reach the router again.">▶ Unfreeze</button>
       <button class="adv-only" onclick="rollback()" data-tip="Restore the last verified working configuration snapshot and restart the router.">↩ Rollback</button>
     </div>
     <div class="hint adv-only" id="active-bin" style="margin-top:8px">Binary: ...</div>
@@ -1958,8 +2133,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn active" data-sz="300px" onclick="setPaneSize('300px')" data-tip="Medium pane height (300px).">M</button>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
-        <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agents like OpenCode/OpenSky never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
-        <button id="btn-auto-heal" class="active" onclick="toggleAutoHeal()" data-tip="Autonomous OOM Self-Healing: if another app (ComfyUI, game, browser) is using VRAM and causes a load OOM or offline error on a client request, automatically probes live GPU headroom, adapts cache/offload, reloads the model, and transparently retries the request.">🩹 Auto-Heal: ON</button>
+        <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agent loops never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
+        <button id="btn-auto-heal" class="active" onclick="toggleAutoHeal()" data-tip="Autonomous OOM Self-Healing: if another GPU process (app, game, or browser) is using VRAM and causes a load OOM or offline error on a client request, automatically probes live GPU headroom, adapts cache/offload, reloads the model, and transparently retries the request.">🩹 Auto-Heal: ON</button>
         <button id="btn-pin-model" class="active" onclick="togglePinModel()" data-tip="Anti-Ping-Pong Lock (recommended with --models-max 1): if a tool, subagent, or old session requests a different model while one is already loaded in VRAM, transparently route it to the loaded model instead of triggering a 19s LRU eviction and wiping your KV cache.">🔒 Pin Model: ON</button>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
         <button onclick="clearTraces()" data-tip="Clear captured turns and screenshot thumbnails from the monitor.">Clear</button>
@@ -2031,7 +2206,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="app-ctx-strip" id="app-ctx-strip"></div>
     <div class="turn-legend" data-tip="Each pill below is one request sent through the Tap Proxy (:18088). Click any pill to inspect that turn's images, Thinking, Reply, and tool calls."><span><strong style="color:#cbd5e1">Turns:</strong></span><span><span class="tdot think" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Thinking</span><span><span class="tdot live" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Working</span><span><span class="tdot ok" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Done</span><span><span class="tdot err" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Cancelled/Err</span><span>🖼 = Images attached</span><span>· Hover any pill for context breakdown</span></div>
     <div class="turn-bar" id="turn-bar" style="margin-top:4px"><span class="hint">No turns captured yet on the Tap Proxy.</span></div>
-    <div id="single-view"><div class="hint" style="padding:6px 0">Connect Open WebUI, Cline, OpenCode, or OpenSky to the Tap Proxy URL below to watch thoughts &amp; screenshots stream live.</div></div>
+    <div id="single-view"><div class="hint" style="padding:6px 0">Connect any OpenAI-compatible chat, coding, or vision client to the Tap Proxy URL below to watch thoughts &amp; screenshots stream live.</div></div>
     <div class="flex-between" style="margin-top:7px">
       <label style="font-weight:500;font-size:12px;color:var(--m);cursor:pointer" data-tip="Automatically jump to each newest incoming request as it starts. Turn off when inspecting an older turn."><input type="checkbox" id="c-autofollow" checked style="width:auto;margin:0"/> Auto-follow newest turn</label>
       <span class="hint" data-tip="Tip: drag the bottom-right corner of the Thinking or Reply box to resize it vertically.">Drag pane corner to resize</span>
@@ -2045,7 +2220,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <h2>1. Choose Model &amp; Context <span class="qtip" data-tip="Select a configured model from config.local.json or choose 'Custom GGUF Path' to paste any model file path on disk.">?</span></h2>
     <div id="model-zone"><div class="field"><select id="c-model" data-tip="The GGUF model to load. Split models should point to the 00001-of-0000X.gguf shard."></select></div>
     <div id="custom-wrap" style="display:none">
-      <div class="field"><label>Model ID <span class="qtip" data-tip="Friendly name shown in Open WebUI / Cline / OpenCode.">?</span></label><input type="text" id="c-custom-id" value="custom-moe"/></div>
+      <div class="field"><label>Model ID <span class="qtip" data-tip="Friendly model ID shown in your client app.">?</span></label><input type="text" id="c-custom-id" value="custom-moe"/></div>
       <div class="field"><label>GGUF Path <span class="qtip" data-tip="Full path to the .gguf file (first shard if split).">?</span></label><input type="text" id="c-custom-model" placeholder="/path/to/model-00001-of-00002.gguf"/></div>
       <div class="field"><label>LoRA Path (optional) <span class="qtip" data-tip="Optional LoRA adapter .gguf applied at runtime. Leave blank for base/merged models.">?</span></label><input type="text" id="c-custom-lora" placeholder="optional"/></div>
       <div class="field"><label>Vision mmproj GGUF (optional) <span class="qtip" data-tip="Optional multimodal projector .gguf (e.g. mmproj-BF16.gguf or Q8_0) to let the model read screenshots and images.">?</span></label><input type="text" id="c-custom-mmproj" placeholder="optional"/></div>
@@ -2067,10 +2242,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="easy-only">
       <h2 style="margin-top:12px">2. Pick a One-Click Mode <span class="qtip" data-tip="Presets automatically pick the best KV cache slot count, memory sharing, vision placement, and speedup flags for how you use the AI.">?</span></h2>
       <div class="preset-grid">
-        <button class="preset active" id="pre-single" onclick="applyPreset('single')" data-tip="Best when using one app at a time (e.g. Open WebUI OR Cline). Enables maximum cold prompt-reading speed.">
+        <button class="preset active" id="pre-single" onclick="applyPreset('single')" data-tip="Best when using one client app at a time. Enables maximum cold prompt-reading speed.">
           <strong>⚡ Fast Single-App</strong><span>Max speed for one chat or coding agent at a time.</span>
         </button>
-        <button class="preset" id="pre-multi" onclick="applyPreset('multi')" data-tip="Keeps 2 independent KV caches hot in one shared VRAM pool (--parallel 2 --kv-unified --no-cache-idle-slots) so switching between e.g. OpenCode and a desktop vision agent is instant.">
+        <button class="preset" id="pre-multi" onclick="applyPreset('multi')" data-tip="Keeps 2 independent KV caches hot in one shared VRAM pool (--parallel 2 --kv-unified --no-cache-idle-slots) so switching between two client apps is instant.">
           <strong>🧩 Two Apps Hot (Shared KV)</strong><span>Instant switching between coding agent + vision/chat app.</span>
         </button>
         <button class="preset" id="pre-deep" onclick="applyPreset('deep')" data-tip="Sets 512K context with conservative VRAM usage and GPU vision on the idle secondary GPU (if present).">
@@ -2100,7 +2275,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <button class="primary" id="btn-apply" style="width:100%;padding:12px;margin-top:8px;font-size:14px" onclick="applyConfig()" data-tip="Writes the config, measures live free VRAM, starts the model, automatically retries if VRAM is tight, and runs a quick sanity check.">⚡ Auto-Configure &amp; Start Server</button>
     <div id="phase-easy" class="hint easy-only" style="margin-top:8px;text-align:center;color:var(--am)">Ready</div>
 
-    <div class="endpoint-box" data-tip="Paste this URL as the OpenAI-compatible Base URL in Open WebUI, OpenCode, Cline, or OpenSky (API key blank). Routing through this Tap Proxy lets the Live Monitor show thoughts & screenshots.">
+    <div class="endpoint-box" data-tip="Paste this URL as the OpenAI-compatible Base URL in any client app (API key blank). Routing through this Tap Proxy lets the Live Monitor show thoughts & screenshots.">
       <div><strong>Connect your AI app to:</strong> <code id="tap-url-box" style="color:var(--a);font-size:13px">http://127.0.0.1:18088/v1</code> <span class="hint">(plain http://, no API key)</span></div>
       <button onclick="copyTap()" id="btn-copy">Copy URL</button>
     </div>
@@ -2281,9 +2456,9 @@ const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replac
 const TOUR_EASY = [
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Your Hardware & Server Controls', b: 'Every detected GPU appears here automatically (works with 1, 2, 3, 4, 6+ GPUs), plus Start / Restart / Stop. If your NVIDIA driver was just updated, an amber banner appears right inside this window explaining why telemetry is paused until reboot.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#model-zone', t: '1. Pick Your Model & Memory Window', b: 'Choose any model from your config (or "Custom GGUF Path..." to paste a file path). Then pick how much chat/code memory to give it — 128K or 256K is ideal for coding and long conversations.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.preset-grid', t: '2. Choose a One-Click Mode', b: 'Fast Single-App gives maximum speed for one app at a time. Two Apps Hot (Shared KV) keeps 2 independent caches warm so e.g. OpenCode and a vision agent switch instantly. Deep Research jumps to 512K context.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.preset-grid', t: '2. Choose a One-Click Mode', b: 'Fast Single-App gives maximum speed for one app at a time. Two Apps Hot (Shared KV) keeps 2 independent caches warm so two independent client apps switch instantly. Deep Research jumps to 512K context.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#btn-apply', t: '3. Auto-Configure & Start', b: 'This checks your live free VRAM (accounting for open browsers/IDEs), launches the model, and if VRAM runs short it automatically retries up to 8 times — adjusting split, prefill batch, offload, cache, and vision until it passes a live sanity test.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.endpoint-box', t: '4. Connect Your AI Apps Here', b: 'Paste this Tap Proxy URL (plain http://, blank API key) into Open WebUI, OpenCode, Cline, or OpenSky. Traffic passes straight through with zero delay and unlocks live thought & screenshot monitoring.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.endpoint-box', t: '4. Connect Your AI Apps Here', b: 'Paste this Tap Proxy URL (plain http://, blank API key) into any OpenAI-compatible client app. Traffic passes straight through with zero delay and unlocks live thought & screenshot monitoring.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: '5. Live Thinking & Screenshot Monitor', b: 'One clean window shows every screenshot, live thinking token (even for stream:false apps!), reply, and tool call. Use S/M/L or ⛶ Expand, drag the pane corner to resize, or click Pause Capture for privacy.' },
   { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: '6. Pre-Flight Doctor (NVMe, RAM & Tools)', b: 'We switched to the Setup Wizard tab! This panel checks your GPUs, RAM, free disk space, whether your drive is NVMe/SSD/HDD, and CUDA build tools — and can enable 1-click Auto-Start on Login.' },
   { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: '7. One-Click Download, Build & Tune', b: 'Pick Uncensored, Standard (Stock), Both, or a Custom URL. It shows an honest storage & time estimate first, resumes interrupted downloads safely, builds our patched bel-server or llama.cpp, and saves checkpoints after every step.' },
@@ -2293,7 +2468,7 @@ const TOUR_EASY = [
 
 const TOUR_ADV = [
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Dynamic N-GPU Telemetry & Rollback', b: 'Scales automatically from 0 to 8+ GPUs, showing live VRAM, temp, PCIe link speed, and utilization. The Rollback button restores your last verified models.ini and service unit in one click.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Single-Window Tap Proxy & Multi-Slot Pill', b: 'The slot pill polls each child server slot directly (S0, S1, ...) showing live tokens & PROC/IDLE state. The tap proxy (:18088) enforces an inference-only allowlist and upgrades stream:false clients to live SSE.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Single-Window Tap Proxy & Multi-Slot Pill', b: 'The slot pill polls each child server slot directly (S0, S1, ...) showing live tokens & PROC/IDLE state. The tap proxy enforces an inference-only allowlist and upgrades stream:false clients to live SSE.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#adv-knobs', t: 'Engine, Vision Auto-Placement & Multi-Slot KV', b: 'Choose Betelgeuse vs stock llama.cpp, auto/pinned GPU vision device, --parallel 1–8 slots, --kv-unified (with automatic --no-cache-idle-slots so idle apps never wipe!), BEL_LAYER_MAJOR=1, MoE VRAM cache, and probabilistic MTP.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#plan-box', t: 'Live Automated Plan Preview', b: 'Displays the exact flags, CUDA_VISIBLE_DEVICES ordering, entropy-guided -ot expression, KV types, tensor-split, and safe compaction threshold that will be written to disk.' },
   { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#log-box', t: 'Auto-Tune Decisions & Raw Router Logs', b: 'Toggle between the 8-attempt self-healing tuner trace (every OOM shift, pub trim, ncmoe bump, and sanity check) and raw backend logs.' },
@@ -2489,6 +2664,29 @@ function copyTap(){ if(!tapUrl) return; navigator.clipboard?.writeText(tapUrl); 
 async function clearTraces(){ await api('/api/traces/clear',{method:'POST'}); pollMonitor(); }
 async function setMaxImages(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_images_kept:Number(v)})}); pollMonitor(); }
 async function togglePinModel(){ const cur = !(window._lastMon && window._lastMon.pin_loaded_model === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin_loaded_model: !cur})}); pollMonitor(); }
+async function freezeAndKillAll(){
+  // Instant visual feedback (zero waiting for the 2s poll!)
+  const hb=document.getElementById('live-hero-badge'), ht=document.getElementById('live-hero-title'), hs=document.getElementById('live-hero-sub');
+  const hero=document.getElementById('live-hero');
+  if(hero){ hero.classList.add('is-frozen'); hero.classList.remove('is-live','is-loading'); }
+  if(hb) hb.textContent='FROZEN';
+  if(ht) ht.textContent='Stopping & Aborting...';
+  if(hs) hs.textContent='Closing active streams and terminating router PID tree...';
+  const ppv=document.getElementById('spd-pp-val'), tgv=document.getElementById('spd-tg-val');
+  const ppb=document.getElementById('spd-pp-bar'), tgb=document.getElementById('spd-tg-bar');
+  const sum=document.getElementById('spd-summary');
+  if(ppv) ppv.textContent='—'; if(tgv) tgv.textContent='—';
+  if(ppb) ppb.style.width='0%'; if(tgb) tgb.style.width='0%';
+  if(sum) sum.textContent='FROZEN — all streams aborted';
+  const r = await api('/api/freeze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kill_agents:true})});
+  if(!r.ok) alert(r.error||'Freeze failed');
+  poll(); pollMonitor();
+}
+async function unfreezeProxy(){
+  const r = await api('/api/unfreeze',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(!r.ok) alert(r.error||'Unfreeze failed');
+  poll(); pollMonitor();
+}
 async function toggleAutoHeal(){ const cur = !(window._lastMon && window._lastMon.auto_heal_oom === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_heal_oom: !cur})}); pollMonitor(); }
 async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
@@ -2779,9 +2977,22 @@ async function poll(){
     document.getElementById('txt-model').textContent = ld.length?`LIVE: ${ld.join(', ')}`:(ldg.length?`Loading: ${ldg.join(', ')}`:'Unloaded');
     const hero = document.getElementById('live-hero'), hb = document.getElementById('live-hero-badge'), ht = document.getElementById('live-hero-title'), hs = document.getElementById('live-hero-sub'), hbtn = document.getElementById('live-hero-load');
     if(hero){
-      hero.classList.toggle('is-live', ld.length > 0);
-      hero.classList.toggle('is-loading', !ld.length && ldg.length > 0);
-      if(ld.length){
+      const isFrz = !!s.frozen;
+      hero.classList.toggle('is-frozen', isFrz);
+      hero.classList.toggle('is-live', !isFrz && ld.length > 0);
+      hero.classList.toggle('is-loading', !isFrz && !ld.length && ldg.length > 0);
+      const bk = document.getElementById('btn-freeze-kill'), bu = document.getElementById('btn-unfreeze');
+      const hk = document.getElementById('live-hero-kill'), hu = document.getElementById('live-hero-unfreeze');
+      if(bk) bk.style.display = isFrz ? 'none' : 'inline-flex';
+      if(bu) bu.style.display = isFrz ? 'inline-flex' : 'none';
+      if(hk) hk.style.display = isFrz ? 'none' : 'inline-flex';
+      if(hu) hu.style.display = isFrz ? 'inline-flex' : 'none';
+      if(isFrz){
+        hb.textContent = 'FROZEN';
+        ht.textContent = 'Stopped, Unloaded & Frozen';
+        hs.textContent = 'All active proxy streams aborted · proxy blocking requests & auto-heal until you click Unfreeze.';
+        if(hbtn) hbtn.style.display = 'none';
+      } else if(ld.length){
         hb.textContent = 'LIVE';
         ht.textContent = ld.join(', ');
         const gsum = (s.gpus||[]).map(g=>`GPU${g.index} ${g.free_mib}M free`).join(' · ');
@@ -3126,7 +3337,7 @@ BuildTools: git=${r.toolchain.tools.git?'✓':'✗'} cmake=${r.toolchain.tools.c
     const ok = m.fits_hw && m.fits_disk;
     const badge = m.category === 'uncensored' ? '<span class="badge thinking">Uncensored</span>' : '<span class="badge answering">Standard</span>';
     return `<label class="mcard" style="display:block;cursor:pointer;opacity:${ok?1:.68}" data-tip="${esc(m.best_for)}">
-      <div class="flex-between"><strong><input type="checkbox" class="w-mcb" value="${esc(m.id)}" ${ok && m.id==='qwen4-35b-heretic-v3-q4'?'checked':''} onchange="refreshWizEta()" style="width:auto;margin-right:6px"/>${esc(m.name)}</strong>${badge}</div>
+      <div class="flex-between"><strong><input type="checkbox" class="w-mcb" value="${esc(m.id)}" ${ok && r.models.find(x=>x.fits_hw&&x.fits_disk)?.id===m.id?'checked':''} onchange="refreshWizEta()" style="width:auto;margin-right:6px"/>${esc(m.name)}</strong>${badge}</div>
       <div class="hint" style="margin-top:5px">${m.size_gb} GiB · min ${m.min_vram_gb}G VRAM / ${m.min_ram_gb}G RAM · ${m.supports_vision?'Vision ✓':'Text only'}</div>
       <div class="hint" style="color:${ok?'var(--g)':'var(--am)'}">${esc(m.fit_note)}</div>
     </label>`;
@@ -3140,7 +3351,7 @@ function pickCat(cat){
     const m = (wizAudit.models||[]).find(x=>x.id===cb.value);
     if(!m) return;
     if(cat==='none') cb.checked = false;
-    else if(cat==='both') cb.checked = m.fits_hw && m.fits_disk && (m.id==='qwen4-35b-heretic-v3-q4' || m.id==='qwen4-35b-stock');
+    else if(cat==='both'){ const fit=(wizAudit.models||[]).filter(x=>x.fits_hw&&x.fits_disk); const p1=fit.find(x=>x.category==='uncensored'), p2=fit.find(x=>x.category==='standard'); cb.checked = (p1 && m.id===p1.id) || (p2 && m.id===p2.id); }
     else cb.checked = m.category===cat && m.fits_hw && m.fits_disk && m.size_gb <= 35;
   });
   refreshWizEta();
@@ -3311,7 +3522,7 @@ function renderBenchChart(){
   const ptCircles = allRows.map(r => {
     const px = mx(Number(r[xk])), py = my(Number(r[yk]));
     const rad = Math.max(5.5, Math.min(11, 5 + Math.log2(Math.max(16, r.ctx/1024)) - 3.5));
-    const lbl = `${r.model_id.replace('heretic_v3_','v3-').replace('heretic_fused','v2-fused')} ${r.ctx>=1048576?'1M':Math.round(r.ctx/1024)+'K'}`;
+    const lbl = `${r.model_id.length>18?r.model_id.slice(0,16)+'..':r.model_id} ${r.ctx>=1048576?'1M':Math.round(r.ctx/1024)+'K'}`;
     return { r, px, py, rad, lbl, col: colorOf(r.model_id) };
   });
 
@@ -3531,7 +3742,7 @@ class Handler(BaseHTTPRequestHandler):
                 "service": ROUTER.status(), "service_info": ROUTER.service_info(),
                 "gpus": _gpus, "gpu_error": _gerr, "mem": hw.read_system_memory(),
                 "models": get_router_models(), "models_cfg": CFG["models"],
-                "worker": WORKER.snapshot(), "router_logs": ROUTER.tail_logs(90) if want_logs else "",
+                "worker": WORKER.snapshot(), "frozen": TAP.frozen, "router_logs": ROUTER.tail_logs(90) if want_logs else "",
             })
         elif u.path == "/api/traces":
             ci = get_loaded_child_info()
@@ -3583,8 +3794,19 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/plan":
             self._json(resolve_plan(body))
         elif p == "/api/apply":
+            TAP.set_frozen(False)
             ok, msg = WORKER.apply(body)
             self._json({"ok": ok, "error": "" if ok else msg})
+        elif p == "/api/freeze":
+            notes = kill_all_and_freeze(freeze_proxy=True, kill_agents=bool(body.get("kill_agents", True)))
+            self._json({"ok": True, "frozen": True, "message": " | ".join(notes)})
+        elif p == "/api/unfreeze":
+            TAP.set_frozen(False)
+            with WORKER.lock:
+                if WORKER.phase.startswith("FROZEN"):
+                    WORKER.phase = "Unfrozen — ready"
+            WORKER.log("Unfroze Tap Proxy (clients & auto-heal enabled).")
+            self._json({"ok": True, "frozen": False})
         elif p == "/api/service":
             act = body.get("action")
             try:
@@ -3640,8 +3862,11 @@ def main():
     ap.add_argument("--ui-port", type=int, default=UI_PORT)
     ap.add_argument("--tap-port", type=int, default=TAP_PORT)
     ap.add_argument("--allow-remote", action="store_true", help="Allow non-loopback Host headers (use only behind trusted VPN/TLS)")
+    ap.add_argument("--start-frozen", action="store_true", help="Start with :18088 Tap Proxy frozen so clients cannot auto-wake the router")
     args = ap.parse_args()
     UI_PORT, TAP_PORT, ALLOW_REMOTE = args.ui_port, args.tap_port, args.allow_remote
+    if args.start_frozen:
+        TAP.set_frozen(True)
     if ROUTER_HOST not in ("127.0.0.1", "localhost", "::1") and not ALLOW_REMOTE:
         sys.exit(f"REFUSING to bind non-loopback host '{ROUTER_HOST}' without --allow-remote (security protection).")
 

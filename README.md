@@ -4,7 +4,7 @@
 
 > **Pure Python 3 standard library — `pip install` nothing.** Auto-detects your GPUs, VRAM, PCIe link speeds, RAM, and swap, then automatically finds, loads, and self-heals the fastest stable configuration for your machine.
 
-Works with **Open WebUI**, **OpenCode**, **Cline**, **OpenSky**, and any OpenAI-compatible client across **Qwen**, **DeepSeek**, **Mixtral**, **GLM**, **Llama 4**, and other GGUF models.
+Works with **any OpenAI-compatible chat, coding, or vision client** across **Qwen**, **DeepSeek**, **Mixtral**, **GLM**, **Llama 4**, and other GGUF models.
 
 ---
 
@@ -19,9 +19,9 @@ Works with **Open WebUI**, **OpenCode**, **Cline**, **OpenSky**, and any OpenAI-
   `tensor-split balance` → `prefill-ubatch trim (1024→512→256)` → `MoE CPU offload bump (ncmoe += 2)` → `MoE cache trim` → `GPU→CPU vision fallback` → `CUDA-Graph headroom floor check (>= 256 MiB)` → live inference sanity check, with automatic rollback on failure.
 - **"My PC freezes or swaps 8+ GB to disk when loading MoE models on 32 GB RAM."**
   Uses `--load-mode dio --lazy-mode on` (Direct I/O selective host pinning when supported, else `mmap`), asymmetric `q8_0/q4_0` KV cache, and enforces hard zero-swap gates in `moe_sweeper.py` (`nice -n 19 ionice -c 3`).
-- **"I can't see what my local agent (OpenCode / Cline / OpenSky) is thinking or looking at."**
+- **"I can't see what my local agent is thinking or looking at."**
   Built-in **Single-Window Live Monitor & Transparent Tap Proxy (`:18088 → :18081`)** displays incoming screenshots as thumbnails, live streaming `reasoning_content` / `<think>` tokens, replies, and tool calls — and **transparently upgrades non-streaming (`stream: false`) requests to SSE upstream** so you watch thoughts stream live while clients still receive standard JSON.
-- **"Running two tools (e.g. Cline/OpenCode + a desktop vision agent) wipes the KV cache every turn."**
+- **"Running two client apps at the same time wipes the KV cache every turn."**
   Built-in **Custom Multi-Slot KV Controls (`--parallel 1–8`, `--kv-unified`, `--no-cache-idle-slots`)** keep multiple apps hot simultaneously in one shared VRAM pool with automatic prefix routing (LCP similarity) — zero client code changes required.
 - **"Vision screenshots take 20+ seconds on CPU."**
   **Dynamic GPU Vision Auto-Placement** automatically puts `mmproj` on whichever GPU has the most free VRAM (`--mmproj-offload --mmproj-device CUDA0/CUDA1`), cutting screenshot encoding from ~21s to ~4–6s, with automatic CPU fallback if VRAM gets tight.
@@ -49,7 +49,7 @@ Edit `config.local.json` to point to your `llama-server` or `bel-server` binary 
     python3 moe_control.py
 
 - **Control Panel & Live Monitor:** `http://127.0.0.1:8788`
-- **Live Tap Proxy (for Open WebUI / OpenCode / Cline / OpenSky):** `http://127.0.0.1:18088/v1` *(plain `http://`, API key blank)*
+- **Live Tap Proxy (for any OpenAI-compatible client):** `http://127.0.0.1:18088/v1` *(plain `http://`, API key blank)*
 
 ### Optional: Run the Zero-Swap Pruned Auto-Sweeper
 
@@ -66,7 +66,7 @@ Results are written to `sweep_results.csv` and `tuned_tiers.json` (automatically
 
 ## Real-World Verified Results (Mixed Dual-GPU Consumer Rig)
 
-Measured on **RTX 5060 Ti (16 GB, PCIe 4.0 x8) + RTX 3070 Ti (8 GB, PCIe 3.0 x4) + Ryzen 5 5600X + 31 GiB RAM** running **Qwen4-35B-A3B** (`q8_0/q4_0` KV, `--load-mode dio --lazy-mode on`, entropy-guided `-ot`, probabilistic MTP, `BEL_LAYER_MAJOR=1`, `0.0 MiB` swap):
+Example measurements on a dual-GPU desktop (**16 GB PCIe 4.0 x8 + 8 GB PCIe 3.0 x4 + 6-core CPU + 32 GB RAM**) running a **35B-A3B MoE model** (`q8_0/q4_0` KV, `--load-mode dio --lazy-mode on`, entropy-guided `-ot`, probabilistic MTP, `BEL_LAYER_MAJOR=1`, `0.0 MiB` swap):
 
 | Workload / Model | Context | Cold Prefill | Decode (`temp=1.0`) | GPU Vision (`mmproj-BF16`) | `VmSwap` |
 |---|---:|---:|---:|---:|---:|
@@ -80,7 +80,7 @@ Measured on **RTX 5060 Ti (16 GB, PCIe 4.0 x8) + RTX 3070 Ti (8 GB, PCIe 3.0 x4)
 ## FAQ & Troubleshooting
 
 - **Why am I not seeing thoughts in the Live Monitor?**
-  Make sure your client (Open WebUI, OpenCode, Cline, OpenSky) points to the **Tap Proxy** at `http://127.0.0.1:18088/v1` (plain `http://`, not `https://`), not `:18081/v1` directly.
+  Make sure your client points to the **Tap Proxy** at `http://127.0.0.1:<tap_port>/v1` (default `:18088`, plain `http://`, not `https://`), not the router port directly.
 - **Why does `llama-server` wipe my first app's KV cache when I use `--parallel 2 --kv-unified`?**
   `llama-server` enables `--cache-idle-slots` by default, which clears idle slots under `--kv-unified`. `moe_control.py` automatically sets `--no-cache-idle-slots` + `--cache-ram 0` when using unified multi-slot KV so both apps stay hot in VRAM.
 - **Can I use this with stock `llama.cpp` (without Betelgeuse)?**
