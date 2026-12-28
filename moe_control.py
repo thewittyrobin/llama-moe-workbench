@@ -178,6 +178,7 @@ class RouterManager:
 
     def start_or_restart(self, plan=None):
         if use_systemd():
+            subprocess.run(["systemctl", "--user", "reset-failed", SERVICE_NAME], check=False)
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
             subprocess.run(["systemctl", "--user", "restart", SERVICE_NAME], check=True)
             return
@@ -1324,6 +1325,15 @@ class TapStore:
         self.auto_heal_oom = bool(CFG.get('auto_heal_oom', True))
         self.frozen = False
         self.active_conns = set()
+        self.conn_by_tid = {}
+        self.cancel_by_tid = {}
+        self.queue_mode = str(CFG.get('queue_mode', 'parallel'))  # parallel | sequential | orchestrator
+        self.orchestrator_app_id = str(CFG.get('orchestrator_app_id', ''))
+        self.worker_grace_s = float(CFG.get('worker_grace_s', 1.5))
+        self.sched_cond = threading.Condition(self.lock)
+        self.running_tids = {}     # tid -> app_id
+        self.queued_tids = []      # list of (tid, app_id)
+        self.last_worker_end = 0.0
         self._pinned_cache = (0.0, None)
 
     def _store_data_url(self, url):
@@ -1377,19 +1387,165 @@ class TapStore:
             return self.auto_heal_oom
 
     def set_frozen(self, val):
-        with self.lock:
+        with self.sched_cond:
             self.frozen = bool(val)
+            if self.frozen:
+                for ev in self.cancel_by_tid.values():
+                    ev.set()
+            self.sched_cond.notify_all()
             return self.frozen
 
-    def register_conn(self, conn):
+    def set_queue_settings(self, queue_mode=None, orchestrator_app_id=None, worker_grace_s=None):
+        with self.sched_cond:
+            if queue_mode in ("parallel", "sequential", "orchestrator"):
+                self.queue_mode = queue_mode
+            if orchestrator_app_id is not None:
+                self.orchestrator_app_id = str(orchestrator_app_id or "").strip()[:32]
+            if worker_grace_s is not None:
+                self.worker_grace_s = max(0.0, min(15.0, float(worker_grace_s)))
+            self.sched_cond.notify_all()
+            return {
+                "queue_mode": self.queue_mode,
+                "orchestrator_app_id": self.orchestrator_app_id,
+                "worker_grace_s": self.worker_grace_s,
+            }
+
+    def register_conn(self, conn, tid=None):
         if conn is not None:
             with self.lock:
                 self.active_conns.add(conn)
+                if tid is not None:
+                    self.conn_by_tid[tid] = conn
 
-    def unregister_conn(self, conn):
+    def unregister_conn(self, conn, tid=None):
         if conn is not None:
             with self.lock:
                 self.active_conns.discard(conn)
+                if tid is not None and self.conn_by_tid.get(tid) is conn:
+                    self.conn_by_tid.pop(tid, None)
+
+    def _shutdown_conn(self, c):
+        try:
+            sock = getattr(c, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+            c.close()
+            return True
+        except Exception:
+            return False
+
+    def cancel_traces(self, tid=None, app_id=None, all_queued=False):
+        """Cancel one specific turn, one client stream, or all queued turns cleanly without touching other slots."""
+        to_close = []
+        n_marked = 0
+        with self.sched_cond:
+            target_tids = set()
+            if tid is not None:
+                target_tids.add(int(tid))
+            if app_id:
+                for r in self.traces:
+                    if r.get("app_id") == app_id and r.get("status") in ("queued", "waiting_workers", "prefill", "thinking", "answering", "tool_call"):
+                        target_tids.add(r["id"])
+            if all_queued:
+                for qtid, _ in list(self.queued_tids):
+                    target_tids.add(qtid)
+            for t_id in target_tids:
+                ev = self.cancel_by_tid.get(t_id)
+                if ev is not None:
+                    ev.set()
+                c = self.conn_by_tid.pop(t_id, None)
+                if c is not None:
+                    self.active_conns.discard(c)
+                    to_close.append(c)
+                rec = self.by_id.get(t_id)
+                if rec and rec.get("status") in ("queued", "waiting_workers", "prefill", "thinking", "answering", "tool_call"):
+                    rec["status"] = "cancelled"
+                    rec["error"] = "Cancelled by user"
+                    rec["queue_pos"] = 0
+                    n_marked += 1
+            self.sched_cond.notify_all()
+        for c in to_close:
+            self._shutdown_conn(c)
+        return {"cancelled": max(n_marked, len(to_close)), "sockets_closed": len(to_close)}
+
+    def acquire_turn(self, tid, app_id):
+        """Universal turn scheduler: parallel, strict sequential FIFO, or orchestrator-yields-to-workers."""
+        if tid is None:
+            return True, ""
+        cancel_ev = threading.Event()
+        with self.sched_cond:
+            self.cancel_by_tid[tid] = cancel_ev
+            if self.queue_mode == "parallel" and not self.frozen:
+                self.running_tids[tid] = app_id
+                return True, ""
+            self.queued_tids.append((tid, app_id))
+            try:
+                while True:
+                    if cancel_ev.is_set():
+                        return False, "Cancelled by user"
+                    if self.frozen:
+                        return False, "Router is frozen"
+                    mode = self.queue_mode
+                    if mode == "parallel":
+                        break
+                    if mode == "sequential":
+                        if not self.running_tids and self.queued_tids and self.queued_tids[0][0] == tid:
+                            break
+                        pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
+                        rec = self.by_id.get(tid)
+                        if rec:
+                            rec["status"] = "queued"
+                            rec["queue_pos"] = pos
+                        self.sched_cond.wait(timeout=0.5)
+                        continue
+                    orch = self.orchestrator_app_id
+                    is_orch = bool(orch) and (app_id == orch)
+                    if not is_orch:
+                        first_worker = next((qt for qt, qa in self.queued_tids if (not orch) or (qa != orch)), None)
+                        if not self.running_tids and first_worker == tid:
+                            break
+                        pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
+                        rec = self.by_id.get(tid)
+                        if rec:
+                            rec["status"] = "queued"
+                            rec["queue_pos"] = pos
+                        self.sched_cond.wait(timeout=0.5)
+                    else:
+                        any_worker_q = any(qa != orch for _, qa in self.queued_tids)
+                        first_orch = next((qt for qt, qa in self.queued_tids if qa == orch), None)
+                        grace_rem = (self.last_worker_end + self.worker_grace_s) - time.monotonic() if self.last_worker_end > 0 else 0.0
+                        if not self.running_tids and not any_worker_q and first_orch == tid and grace_rem <= 0.0:
+                            break
+                        pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
+                        rec = self.by_id.get(tid)
+                        if rec:
+                            rec["status"] = "waiting_workers" if (any_worker_q or any(a != orch for a in self.running_tids.values()) or grace_rem > 0) else "queued"
+                            rec["queue_pos"] = pos
+                        self.sched_cond.wait(timeout=min(0.5, max(0.05, grace_rem)) if grace_rem > 0 else 0.5)
+                self.running_tids[tid] = app_id
+                rec = self.by_id.get(tid)
+                if rec:
+                    rec["status"] = "prefill"
+                    rec["queue_pos"] = 0
+                return True, ""
+            finally:
+                self.queued_tids = [(qt, qa) for qt, qa in self.queued_tids if qt != tid]
+
+    def release_turn(self, tid, app_id):
+        if tid is None:
+            return
+        with self.sched_cond:
+            was_running = tid in self.running_tids
+            self.running_tids.pop(tid, None)
+            self.queued_tids = [(qt, qa) for qt, qa in self.queued_tids if qt != tid]
+            self.cancel_by_tid.pop(tid, None)
+            self.conn_by_tid.pop(tid, None)
+            if was_running and self.orchestrator_app_id and app_id and app_id != self.orchestrator_app_id:
+                self.last_worker_end = time.monotonic()
+            self.sched_cond.notify_all()
 
     def abort_all_connections(self):
         with self.lock:
@@ -1560,7 +1716,7 @@ class TapStore:
             "est_img_tokens": est_img_tok, "est_text_tokens": est_txt_tok, "est_total_tokens": est_tot_tok,
             "trimmed_images": int(trimmed_images or 0),
             "rerouted_from": str(rerouted_from or ""),
-            "auto_healed": False, "heal_note": "",
+            "auto_healed": False, "heal_note": "", "queue_pos": 0,
             "app_id": app_id, "app_label": app_lbl,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
@@ -1657,13 +1813,13 @@ class TapStore:
             out = []
             for r in items:
                 c = dict(r)
-                if r["status"] in ("prefill", "thinking", "answering", "tool_call"):
+                if r["status"] in ("queued", "waiting_workers", "prefill", "thinking", "answering", "tool_call"):
                     c["elapsed_s"] = round(time.monotonic() - r["t0"], 2)
                 c.pop("t0", None)
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "frozen": self.frozen, "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "frozen": self.frozen, "queue_mode": self.queue_mode, "orchestrator_app_id": self.orchestrator_app_id, "worker_grace_s": self.worker_grace_s, "queued_count": len(self.queued_tids), "running_count": len(self.running_tids), "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1783,10 +1939,23 @@ class TapProxyHandler(BaseHTTPRequestHandler):
             hdrs["Content-Length"] = str(len(send_body))
 
         conn = None
+        trace_app_id = ""
+        if tid is not None:
+            with TAP.lock:
+                trace_app_id = (TAP.by_id.get(tid) or {}).get("app_id", "")
+        turn_acquired = False
         try:
+            if is_chat and tid is not None:
+                ok_turn, turn_reason = TAP.acquire_turn(tid, trace_app_id)
+                if not ok_turn:
+                    TAP.finish_trace(tid, "cancelled", turn_reason)
+                    self._reject(503, turn_reason)
+                    return
+                turn_acquired = True
+
             def _open_upstream():
                 c = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=600)
-                TAP.register_conn(c)
+                TAP.register_conn(c, tid)
                 c.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
                 return c, c.getresponse()
 
@@ -1904,9 +2073,11 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                 pass
         finally:
             if conn:
-                TAP.unregister_conn(conn)
+                TAP.unregister_conn(conn, tid)
                 try: conn.close()
                 except Exception: pass
+            if turn_acquired or (is_chat and tid is not None):
+                TAP.release_turn(tid, trace_app_id)
 
     def do_GET(self): self._forward()
     def do_POST(self): self._forward()
@@ -1968,7 +2139,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .turn-pill.active{background:#1e2b4a;border-color:var(--a);color:#fff}
   .tdot{width:7px;height:7px;border-radius:50%;background:var(--m)} .tdot.live{background:var(--am)} .tdot.think{background:#5b8cff} .tdot.ok{background:var(--g)} .tdot.err{background:var(--r)}
   .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase}
-  .badge.prefill{background:#3b3114;color:var(--am)} .badge.thinking{background:#1e2854;color:#8cb4ff} .badge.answering,.badge.tool_call{background:#153c2c;color:var(--g)} .badge.done{background:var(--c2);color:var(--m)} .badge.cancelled,.badge.error{background:#461919;color:#ff8a8a}
+  .badge.prefill{background:#3b3114;color:var(--am)} .badge.queued,.badge.waiting_workers{background:#2d1f47;color:#c4b5fd}
+  .x-kill{border:0;background:rgba(239,83,80,.2);color:#ff9b9b;border-radius:999px;padding:0 5px;font-size:10.5px;line-height:1.4;cursor:pointer;margin-left:3px} .x-kill:hover{background:#ef5350;color:#fff}
+  .orch-btn{border:1px solid #334155;background:#0e1526;color:#94a3b8;border-radius:999px;padding:1px 6px;font-size:10px;cursor:pointer} .orch-btn.on{background:#3b2b0d;border-color:#f5b942;color:#fde68a} .badge.thinking{background:#1e2854;color:#8cb4ff} .badge.answering,.badge.tool_call{background:#153c2c;color:var(--g)} .badge.done{background:var(--c2);color:var(--m)} .badge.cancelled,.badge.error{background:#461919;color:#ff8a8a}
   .trace-item{background:#0c0f17;border:1px solid var(--b);border-radius:8px;padding:10px}
   .trace-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px} @media(max-width:900px){.trace-grid{grid-template-columns:1fr}}
   .trace-pane{background:#080a0f;border:1px solid #202636;border-radius:6px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;height:var(--pane-h);min-height:110px;max-height:85vh;resize:vertical;overflow-y:auto;white-space:pre-wrap;word-break:break-word;line-height:1.5}
@@ -2062,8 +2235,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <h1>llama-moe-workbench <span style="font-weight:400;color:var(--m);font-size:12.5px">— Universal MoE Control</span></h1>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
     <div class="mode-switch" data-tip="Easy Mode hides technical flags and configures 90% automatically from your GPUs & RAM. Advanced Mode shows every tuning knob, plan preview, and raw log.">
-      <button id="m-easy" class="active" onclick="setMode('easy')">Easy</button>
-      <button id="m-adv" onclick="setMode('adv')">Advanced</button>
+      <button id="m-easy" class="active" onclick="setMode('easy')" data-tip="Easy Mode: hides low-level tuning knobs and keeps one-click presets, live monitor, and automatic VRAM sizing.">Easy</button>
+      <button id="m-adv" onclick="setMode('adv')" data-tip="Advanced Mode: exposes every engine, multi-slot KV, vision, worker-grace, plan preview, raw log, and CSV/JSON export control.">Advanced</button>
     </div>
     <button onclick="openTour(0)" data-tip="Start the interactive spotlight tour — dims the page, cuts out a clear window around each exact feature, and switches tabs automatically for Easy or Advanced mode.">? Guide</button>
     <span class="pill" data-tip="Whether your llama-server / bel-server router backend is currently running."><span class="dot" id="dot-svc"></span><span id="txt-svc">Router: ...</span></span>
@@ -2091,16 +2264,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
     <span class="cache-hit-pill" id="live-hero-cache" style="display:none" data-tip="Percentage of the latest turn's prompt served instantly from KV cache instead of re-reading from scratch."></span>
     <button class="danger" id="live-hero-kill" onclick="freezeAndKillAll()" style="background:#991b1b;border-color:#ff6b6b;padding:4px 10px;font-size:12px" data-tip="Universal Emergency Stop: freezes the Tap Proxy so nothing can auto-restart the router, aborts all active proxy streams, and stops/unloads the managed router PID tree.">🛑 Freeze &amp; Kill All</button>
-    <button class="green" id="live-hero-unfreeze" onclick="unfreezeProxy()" style="display:none;padding:4px 10px;font-size:12px">▶ Unfreeze</button>
-    <button class="green" id="live-hero-load" onclick="showTab('ctrl');document.getElementById('btn-apply').scrollIntoView({behavior:'smooth',block:'center'})" style="display:none;padding:4px 10px;font-size:12px">Load a Model</button>
+    <button class="green" id="live-hero-unfreeze" onclick="unfreezeProxy()" style="display:none;padding:4px 10px;font-size:12px" data-tip="Unfreeze the Tap Proxy so connected client apps and auto-heal can run again.">▶ Unfreeze</button>
+    <button class="green" id="live-hero-load" onclick="showTab('ctrl');document.getElementById('btn-apply').scrollIntoView({behavior:'smooth',block:'center'})" style="display:none;padding:4px 10px;font-size:12px" data-tip="Jump down to model selection and Auto-Configure & Start.">Load a Model</button>
   </div>
 </div>
 
 <div class="banner" id="welcome-banner">
   <div><strong>New here?</strong> You're in <strong>Easy Mode</strong> — pick a model &amp; preset below, click <strong>Auto-Configure &amp; Start</strong>, and this tool automatically tunes GPU splits, memory, and retries OOMs for you.</div>
   <div style="display:flex;gap:6px">
-    <button onclick="openTour(0)">Take 1-Min Tour</button>
-    <button onclick="dismissWelcome()">Got it</button>
+    <button onclick="openTour(0)" data-tip="Launch the interactive step-by-step Spotlight Tour.">Take 1-Min Tour</button>
+    <button onclick="dismissWelcome()" data-tip="Hide this welcome banner (you can reopen the tour anytime via ? Guide).">Got it</button>
   </div>
 </div>
 
@@ -2134,6 +2307,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="sz-btn" data-sz="560px" onclick="setPaneSize('560px')" data-tip="Tall pane height (560px).">L</button>
         <button id="btn-expand" onclick="toggleExpand()" data-tip="Expand the monitor to fill the entire browser window (press Esc to close).">⛶ Expand</button>
         <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agent loops never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
+        <select id="c-qmode" onchange="setQueueMode(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Multi-Agent Scheduling Mode: Parallel lets multiple clients run simultaneously; Sequential (FIFO) runs strictly 1 request at a time; Orchestrator Yield holds your chosen ★ Orchestrator stream until all worker streams finish."><option value="parallel">Queue: Parallel</option><option value="sequential">Queue: Sequential (1 at a time)</option><option value="orchestrator">Queue: Orchestrator Yield</option></select>
+        <select id="c-wgrace" class="adv-only" onchange="setWorkerGrace(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Worker Grace Window (Orchestrator Yield mode): brief pause after a worker finishes before handing the turn back to the ★ Orchestrator, so multi-step worker loops do not get interrupted mid-action."><option value="0">Grace: 0s</option><option value="1.5" selected>Grace: 1.5s</option><option value="3">Grace: 3s</option><option value="5">Grace: 5s</option></select>
+        <button class="adv-only" id="btn-cancel-q" onclick="cancelAllQueued()" style="display:none" data-tip="Cancel every turn currently waiting in the Tap Proxy queue without interrupting the turn actively running on the GPU.">✕ Cancel Queued</button>
         <button id="btn-auto-heal" class="active" onclick="toggleAutoHeal()" data-tip="Autonomous OOM Self-Healing: if another GPU process (app, game, or browser) is using VRAM and causes a load OOM or offline error on a client request, automatically probes live GPU headroom, adapts cache/offload, reloads the model, and transparently retries the request.">🩹 Auto-Heal: ON</button>
         <button id="btn-pin-model" class="active" onclick="togglePinModel()" data-tip="Anti-Ping-Pong Lock (recommended with --models-max 1): if a tool, subagent, or old session requests a different model while one is already loaded in VRAM, transparently route it to the loaded model instead of triggering a 19s LRU eviction and wiping your KV cache.">🔒 Pin Model: ON</button>
         <button id="btn-pause" onclick="togglePause()" data-tip="Privacy Mode: pause capturing prompts, thoughts, and screenshots into RAM while keeping the proxy forwarding traffic.">⏸ Pause Capture</button>
@@ -2204,7 +2380,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="app-ctx-strip" id="app-ctx-strip"></div>
-    <div class="turn-legend" data-tip="Each pill below is one request sent through the Tap Proxy (:18088). Click any pill to inspect that turn's images, Thinking, Reply, and tool calls."><span><strong style="color:#cbd5e1">Turns:</strong></span><span><span class="tdot think" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Thinking</span><span><span class="tdot live" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Working</span><span><span class="tdot ok" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Done</span><span><span class="tdot err" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Cancelled/Err</span><span>🖼 = Images attached</span><span>· Hover any pill for context breakdown</span></div>
+    <div class="turn-legend" data-tip="Each pill below is one request sent through the Tap Proxy. Click any pill to inspect it, or click ✕ on any active/queued pill to cancel just that turn."><span><strong style="color:#cbd5e1">Turns:</strong></span><span><span class="tdot think" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Thinking</span><span><span class="tdot live" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Working</span><span><span class="tdot ok" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Done</span><span><span class="tdot err" style="display:inline-block;vertical-align:middle;margin-right:3px"></span>Cancelled/Err</span><span>🖼 = Images attached</span><span>· Hover any pill for context breakdown</span></div>
     <div class="turn-bar" id="turn-bar" style="margin-top:4px"><span class="hint">No turns captured yet on the Tap Proxy.</span></div>
     <div id="single-view"><div class="hint" style="padding:6px 0">Connect any OpenAI-compatible chat, coding, or vision client to the Tap Proxy URL below to watch thoughts &amp; screenshots stream live.</div></div>
     <div class="flex-between" style="margin-top:7px">
@@ -2257,12 +2433,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="adv-only" id="adv-knobs">
       <h2 style="margin-top:12px">2. Engine, Vision &amp; Multi-Slot KV <span class="qtip" data-tip="Fine-grained backend controls. Leave defaults if unsure — the self-healing loader automatically adjusts tight VRAM values.">?</span></h2>
       <div class="row">
-        <div><label>Engine <span class="qtip" data-tip="Betelgeuse (bel-server) unlocks MoE VRAM caching, host-RAM KV, Direct I/O pinning, and Layer-Major prefill. Stock llama-server works for standard models.">?</span></label><select id="c-engine"><option value="betelgeuse">Auto — Betelgeuse (bel-server)</option><option value="stock">Fallback — Stock llama-server</option></select></div>
-        <div><label>Vision Offload <span class="qtip" data-tip="Auto GPU picks whichever GPU has the most free VRAM (~4–6s per screenshot vs ~21s on CPU) and safely falls back to CPU if memory is tight.">?</span></label><select id="c-vision"><option value="auto">Auto GPU (most free VRAM)</option><option value="CUDA1">Force CUDA1 (secondary)</option><option value="CUDA0">Force CUDA0 (primary)</option><option value="cpu">Force CPU (0 VRAM)</option><option value="off">Off (text only)</option></select></div>
+        <div><label>Engine <span class="qtip" data-tip="Betelgeuse (bel-server) unlocks MoE VRAM caching, host-RAM KV, Direct I/O pinning, and Layer-Major prefill. Stock llama-server works for standard models.">?</span></label><select id="c-engine" data-tip="Select which local inference engine binary to run (configured in config.local.json)."><option value="betelgeuse">Auto — Betelgeuse (bel-server)</option><option value="stock">Fallback — Stock llama-server</option></select></div>
+        <div><label>Vision Offload <span class="qtip" data-tip="Auto GPU picks whichever GPU has the most free VRAM (~4–6s per screenshot vs ~21s on CPU) and safely falls back to CPU if memory is tight.">?</span></label><select id="c-vision" data-tip="Choose which GPU runs the multimodal vision projector (or CPU/Off). Auto GPU picks the GPU with the most free VRAM."><option value="auto">Auto GPU (most free VRAM)</option><option value="CUDA1">Force CUDA1 (secondary)</option><option value="CUDA0">Force CUDA0 (primary)</option><option value="cpu">Force CPU (0 VRAM)</option><option value="off">Off (text only)</option></select></div>
       </div>
       <div class="row">
-        <div><label>KV Cache Slots (<code>-np</code>) <span class="qtip" data-tip="How many apps stay hot in VRAM simultaneously. Apps are routed automatically by prompt prefix similarity — no manual slot IDs needed.">?</span></label><select id="c-parallel"><option value="1" selected>1 Slot (max cold pp)</option><option value="2">2 Slots (dual-app hot KV)</option><option value="3">3 Slots</option><option value="4">4 Slots</option><option value="5">5 Slots</option><option value="8">8 Slots</option></select></div>
-        <div><label>Per-Slot Cap <span class="qtip" data-tip="Optional hard token limit per slot so one huge chat cannot starve other apps. Dynamic lets apps share fluidly.">?</span></label><select id="c-kv-cap"><option value="0" selected>Dynamic (recommended)</option><option value="32768">32K max/slot</option><option value="65536">64K max/slot</option><option value="131072">128K max/slot</option></select></div>
+        <div><label>KV Cache Slots (<code>-np</code>) <span class="qtip" data-tip="How many apps stay hot in VRAM simultaneously. Apps are routed automatically by prompt prefix similarity — no manual slot IDs needed.">?</span></label><select id="c-parallel" data-tip="Number of concurrent KV cache slots. Use 2+ for multiple hot client apps; multi-slot automatically disables mixed continuous batching to prevent decode stalls."><option value="1" selected>1 Slot (max cold pp)</option><option value="2">2 Slots (dual-app hot KV)</option><option value="3">3 Slots</option><option value="4">4 Slots</option><option value="5">5 Slots</option><option value="8">8 Slots</option></select></div>
+        <div><label>Per-Slot Cap <span class="qtip" data-tip="Optional hard token limit per slot so one huge chat cannot starve other apps. Dynamic lets apps share fluidly.">?</span></label><select id="c-kv-cap" data-tip="Optional maximum tokens per slot under Unified KV so one huge thread cannot starve other slots."><option value="0" selected>Dynamic (recommended)</option><option value="32768">32K max/slot</option><option value="65536">64K max/slot</option><option value="131072">128K max/slot</option></select></div>
       </div>
       <div class="toggle-row" data-tip="Lets multiple slots dynamically share one context pool instead of splitting it 50/50. Automatically enables --no-cache-idle-slots so idle apps are not wiped."><label for="c-kvu">Unified Shared KV Pool (<code>--kv-unified</code>)</label><input type="checkbox" id="c-kvu" checked/></div>
       <div class="toggle-row" data-tip="Processes large prompts layer-by-layer on Betelgeuse so offloaded CPU MoE layers are uploaded once instead of per chunk — up to 3–10× faster prompt reading."><label for="c-lm">Layer-Major Prefill (<code>BEL_LAYER_MAJOR=1</code>)</label><input type="checkbox" id="c-lm" checked/></div>
@@ -2277,7 +2453,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <div class="endpoint-box" data-tip="Paste this URL as the OpenAI-compatible Base URL in any client app (API key blank). Routing through this Tap Proxy lets the Live Monitor show thoughts & screenshots.">
       <div><strong>Connect your AI app to:</strong> <code id="tap-url-box" style="color:var(--a);font-size:13px">http://127.0.0.1:18088/v1</code> <span class="hint">(plain http://, no API key)</span></div>
-      <button onclick="copyTap()" id="btn-copy">Copy URL</button>
+      <button onclick="copyTap()" id="btn-copy" data-tip="Copy the Tap Proxy OpenAI-compatible Base URL to your clipboard.">Copy URL</button>
     </div>
   </div>
 
@@ -2299,7 +2475,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="wrap" style="padding-bottom:24px;max-width:1100px;margin:0 auto">
     <div class="banner" id="wiz-resume-bar" style="margin:0 0 12px;display:none">
       <div id="wiz-resume-txt"></div>
-      <div style="display:flex;gap:6px"><button class="primary" onclick="startWizard(true)">▶ Resume Where I Left Off</button><button onclick="document.getElementById('wiz-resume-bar').style.display='none'">Start Fresh</button></div>
+      <div style="display:flex;gap:6px"><button class="primary" onclick="startWizard(true)" data-tip="Resume the interrupted Setup Wizard from its last saved checkpoint.">▶ Resume Where I Left Off</button><button onclick="document.getElementById('wiz-resume-bar').style.display='none'" data-tip="Dismiss the saved checkpoint banner and configure a fresh run.">Start Fresh</button></div>
     </div>
 
     <div class="card" id="wiz-card-hw" style="margin-bottom:12px">
@@ -2327,7 +2503,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row" style="margin-top:12px">
         <div><label>Models Storage Folder <span class="qtip" data-tip="Where GGUF files will be downloaded. Put this on an NVMe or SATA SSD for best speed.">?</span></label><input type="text" id="w-mdir" value="~/llama_models" onchange="loadWizard(false)"/></div>
         <div><label>Engine Source <span class="qtip" data-tip="Build our patched Betelgeuse fork (workbench-tuned, recommended), official Betelgeuse, stock llama.cpp, or reuse your existing binary.">?</span></label>
-          <select id="w-eng" onchange="refreshWizEta()">
+          <select id="w-eng" onchange="refreshWizEta()" data-tip="Choose whether to reuse your existing server binary or clone and compile a fresh engine natively for your GPUs.">
             <option value="existing">Use Existing Configured Binary (fastest)</option>
             <option value="betelgeuse_tuned">Build Patched Betelgeuse (workbench-tuned · recommended)</option>
             <option value="betelgeuse_upstream">Build Official Betelgeuse (main)</option>
@@ -2338,7 +2514,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row">
         <div><label>Custom GGUF URL or Local Path (optional) <span class="qtip" data-tip="Paste any direct Hugging Face .gguf URL or local file path to include in download & auto-tuning.">?</span></label><input type="text" id="w-custom" placeholder="https://huggingface.co/.../model.gguf or /path/to/model.gguf" oninput="refreshWizEta()"/></div>
         <div><label>Vision Projector <span class="qtip" data-tip="Q8_0 (0.59 GiB) is near-lossless and saves 275 MiB VRAM; BF16 (0.86 GiB) is full precision.">?</span></label>
-          <select id="w-mmproj" onchange="refreshWizEta()">
+          <select id="w-mmproj" onchange="refreshWizEta()" data-tip="Choose the optional multimodal vision projector precision to download alongside your models.">
             <option value="qwen4-mmproj-q8">Qwen4 Vision Q8_0 (0.59 GiB · recommended)</option>
             <option value="qwen4-mmproj-bf16">Qwen4 Vision BF16 (0.86 GiB)</option>
             <option value="">None (Text Only)</option>
@@ -2384,17 +2560,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button data-bpre="ctx-speed" onclick="setBenchPreset('ctx-speed',this)" data-tip="Shows how each model holds speed across 32K–1M context lengths.">Speed vs Context</button>
           </div>
           <div class="adv-only" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:11.5px">
-            <label style="margin:0;font-weight:500">X:<select id="bx-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()">
+            <label style="margin:0;font-weight:500">X:<select id="bx-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()" data-tip="Select the metric plotted on the horizontal (X) axis.">
               <option value="dec_tps" selected>Decode t/s</option><option value="pp_tps">Prefill t/s</option>
               <option value="ctx">Context (K)</option><option value="min_free_vram">Min Free VRAM</option>
               <option value="intel_index">Intel Index</option><option value="coding_score">Coding Score</option>
             </select></label>
-            <label style="margin:0;font-weight:500">Y:<select id="by-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()">
+            <label style="margin:0;font-weight:500">Y:<select id="by-axis" style="width:auto;padding:3px 6px;margin-left:3px" onchange="renderBenchChart()" data-tip="Select the metric plotted on the vertical (Y) axis.">
               <option value="pp_tps" selected>Prefill / Reading t/s</option><option value="dec_tps">Decode t/s</option>
               <option value="intel_index">Intel Index</option><option value="coding_score">Coding Score</option>
               <option value="reasoning_score">Reasoning Score</option><option value="agentic_score">Agentic Score</option>
             </select></label>
-            <button id="btn-blabels" class="active" onclick="toggleBenchLabels()" style="padding:3px 8px">Labels: ON</button>
+            <button id="btn-blabels" class="active" onclick="toggleBenchLabels()" style="padding:3px 8px" data-tip="Show or hide collision-avoiding point labels on the chart.">Labels: ON</button>
           </div>
         </div>
         <div class="bchart-svg-box" id="bchart-box">
@@ -2437,9 +2613,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <p id="tour-body" style="color:#d2daed;font-size:13px;line-height:1.5;margin:6px 0 0"></p>
   <div class="step-dots" id="tour-dots"></div>
   <div class="flex-between">
-    <button onclick="tourMove(-1)" id="tour-prev">← Back</button>
-    <button onclick="switchTourMode()" id="tour-mode-hint" style="font-size:11px;color:#9bc0ff;background:transparent;border-color:#2e416b"></button>
-    <button class="primary" onclick="tourMove(1)" id="tour-next">Next →</button>
+    <button onclick="tourMove(-1)" id="tour-prev" data-tip="Go to the previous walkthrough step (Left Arrow).">← Back</button>
+    <button onclick="switchTourMode()" id="tour-mode-hint" data-tip="Switch between Easy Mode and Advanced Mode walkthroughs." style="font-size:11px;color:#9bc0ff;background:transparent;border-color:#2e416b"></button>
+    <button class="primary" onclick="tourMove(1)" id="tour-next" data-tip="Go to the next walkthrough step (Right Arrow).">Next →</button>
   </div>
 </div>
 
@@ -2454,28 +2630,28 @@ const api = async (p, o={}) => {
 const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 const TOUR_EASY = [
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Your Hardware & Server Controls', b: 'Every detected GPU appears here automatically (works with 1, 2, 3, 4, 6+ GPUs), plus Start / Restart / Stop. If your NVIDIA driver was just updated, an amber banner appears right inside this window explaining why telemetry is paused until reboot.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#model-zone', t: '1. Pick Your Model & Memory Window', b: 'Choose any model from your config (or "Custom GGUF Path..." to paste a file path). Then pick how much chat/code memory to give it — 128K or 256K is ideal for coding and long conversations.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.preset-grid', t: '2. Choose a One-Click Mode', b: 'Fast Single-App gives maximum speed for one app at a time. Two Apps Hot (Shared KV) keeps 2 independent caches warm so two independent client apps switch instantly. Deep Research jumps to 512K context.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#btn-apply', t: '3. Auto-Configure & Start', b: 'This checks your live free VRAM (accounting for open browsers/IDEs), launches the model, and if VRAM runs short it automatically retries up to 8 times — adjusting split, prefill batch, offload, cache, and vision until it passes a live sanity test.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.endpoint-box', t: '4. Connect Your AI Apps Here', b: 'Paste this Tap Proxy URL (plain http://, blank API key) into any OpenAI-compatible client app. Traffic passes straight through with zero delay and unlocks live thought & screenshot monitoring.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: '5. Live Thinking & Screenshot Monitor', b: 'One clean window shows every screenshot, live thinking token (even for stream:false apps!), reply, and tool call. Use S/M/L or ⛶ Expand, drag the pane corner to resize, or click Pause Capture for privacy.' },
-  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: '6. Pre-Flight Doctor (NVMe, RAM & Tools)', b: 'We switched to the Setup Wizard tab! This panel checks your GPUs, RAM, free disk space, whether your drive is NVMe/SSD/HDD, and CUDA build tools — and can enable 1-click Auto-Start on Login.' },
-  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: '7. One-Click Download, Build & Tune', b: 'Pick Uncensored, Standard (Stock), Both, or a Custom URL. It shows an honest storage & time estimate first, resumes interrupted downloads safely, builds our patched bel-server or llama.cpp, and saves checkpoints after every step.' },
-  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: '8. Quick Speed Cards', b: 'We switched to Benchmark Results! After tuning, every model gets a simple card showing Reading speed, Typing speed, Vision time, Swap safety, and a 1-click "Use This Model" button.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Easy vs. Advanced Mode', b: 'Click "Advanced" anytime to unlock every low-level flag, full plan preview, raw logs, CSV/JSON exports, and the Advanced walkthrough.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#live-hero', t: 'Live Model Banner & Emergency Freeze', b: 'See at a glance whether a model is LIVE, LOADING, IDLE, or FROZEN, plus the KV cache-hit % pill (e.g. 98% cached). Click 🛑 Freeze & Kill All anytime to instantly freeze the proxy, abort every active stream, and unload GPU VRAM.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Your Hardware & Server Controls', b: 'Every detected GPU appears here automatically (1 to 8+ GPUs), plus Start / Restart / Stop / Freeze & Kill All. On Linux hosts with >= 24 GiB RAM, the router automatically enables MemorySwapMax=0 and Nice=0 so background apps never swap or starve inference.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Live Monitor, Speed Bars, Cancel & Queue Control', b: 'Watch live Reading/Typing speed bars, 3D Rolodex screenshots, Thinking, Reply, and tool calls in one clean window. Use Queue Mode (Parallel / Sequential / Orchestrator Yield), click ★ on any client stream to make it the Orchestrator, click ✕ on any active/queued turn to cancel just that turn, or adjust Keep: Last N img, 🔒 Pin Model, and 🩹 Auto-Heal.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#model-zone', t: '1. Pick Your Model & Memory Window', b: 'Choose any configured model (or "Custom GGUF Path...") and pick your memory window — 128K or 256K is ideal for coding and long sessions.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.preset-grid', t: '2. Choose a One-Click Mode', b: 'Fast Single-App gives maximum single-client speed. Two Apps Hot (Shared KV) keeps 2 independent caches warm with automatic --no-cont-batching so two apps never degrade each other. Deep Research jumps to 512K context.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#btn-apply', t: '3. Auto-Configure & Start', b: 'Measures live free VRAM (accounting for open GPU apps, games, and browsers), configures optimal CPU/GPU MoE share (0.60), and self-heals up to 8 attempts until a live sanity check passes.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.endpoint-box', t: '4. Connect Any Client Here', b: 'Paste this Tap Proxy URL (plain http://, blank API key) into any OpenAI-compatible chat, coding, or vision app to unlock live thought monitoring, Pin Model, Auto-Heal OOM, sticky screenshot trimming, and Orchestrator scheduling.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: '5. Pre-Flight Doctor (NVMe, RAM & Tools)', b: 'Audits GPUs, RAM, free disk space, NVMe vs HDD drive type, and CUDA build tools — plus 1-click Auto-Start on Login.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: '6. One-Click Download, Build & Tune', b: 'Download verified models with resumable checkpoints, compile your chosen engine natively for your GPUs, and auto-tune safely with thermal and swap watchdogs.' },
+  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: '7. Interactive Chart & Quick Speed Cards', b: 'Compare Reading vs Typing, Intelligence vs Speed, and swap safety — click any card or dot to load that exact config.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Easy vs. Advanced Mode', b: 'Switch to Advanced Mode anytime for the High-DPI speed timeline, Worker Grace window, full plan preview, raw logs, and CSV/JSON exports.' },
 ];
 
 const TOUR_ADV = [
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#hw-top-zone', t: 'Dynamic N-GPU Telemetry & Rollback', b: 'Scales automatically from 0 to 8+ GPUs, showing live VRAM, temp, PCIe link speed, and utilization. The Rollback button restores your last verified models.ini and service unit in one click.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Single-Window Tap Proxy & Multi-Slot Pill', b: 'The slot pill polls each child server slot directly (S0, S1, ...) showing live tokens & PROC/IDLE state. The tap proxy enforces an inference-only allowlist and upgrades stream:false clients to live SSE.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#adv-knobs', t: 'Engine, Vision Auto-Placement & Multi-Slot KV', b: 'Choose Betelgeuse vs stock llama.cpp, auto/pinned GPU vision device, --parallel 1–8 slots, --kv-unified (with automatic --no-cache-idle-slots so idle apps never wipe!), BEL_LAYER_MAJOR=1, MoE VRAM cache, and probabilistic MTP.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#plan-box', t: 'Live Automated Plan Preview', b: 'Displays the exact flags, CUDA_VISIBLE_DEVICES ordering, entropy-guided -ot expression, KV types, tensor-split, and safe compaction threshold that will be written to disk.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#log-box', t: 'Auto-Tune Decisions & Raw Router Logs', b: 'Toggle between the 8-attempt self-healing tuner trace (every OOM shift, pub trim, ncmoe bump, and sanity check) and raw backend logs.' },
-  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: 'Pre-Flight Doctor & Crash Recovery', b: 'Checks compute_cap (e.g. sm_86;120), NVMe vs HDD rotational flag, free disk + 15 GiB buffer, cmake/nvcc/g++, and detects interrupted wizard_state.json runs for instant Resume.' },
-  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-models', t: 'Patched Engine Builder & Batch Sweeper', b: 'Clones & compiles thewittyrobin/Betelgeuse (workbench-tuned), upstream Betelgeuse, or stock llama.cpp natively for your exact GPUs, then runs moe_sweeper.py --resume with thermal (85°C) and swap watchdogs.' },
-  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: 'Extensive Matrix & CSV/JSON Export', b: 'Inspect every (model × context tier) result with prefill t/s, decode t/s, deep-context decode, vision ms, VmSwap, free VRAM, KV format, ncmoe, load-mode, and MTP state — exportable to CSV or JSON.' },
-  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Switch Back to Easy Mode Anytime', b: 'Flip back to Easy Mode whenever you just want the clean 3-step view and simple speed cards.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#live-hero', t: 'LIVE Hero, Cache-Hit Pill & Universal Freeze', b: 'Shows live VRAM status, prompt KV cache-hit % (preventing fast cached turns from looking slow), and 🛑 Freeze & Kill All (dynamically aborts active sockets and stops only this router PID tree — never touches sibling servers).' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#mon-section', t: 'Tap Proxy Scheduler, Per-Turn Cancel & High-DPI Timeline', b: 'Controls Queue Mode (Parallel / Sequential FIFO / Orchestrator Yield), Worker Grace window (0–5s), ★ Orchestrator stream selection, per-turn ✕ Cancel, 🩹 Auto-Heal OOM, 🔒 Pin Model, sticky Keep: Last N screenshot trimming, 3D Rolodex carousel, and the High-DPI dual-axis live speed timeline (including live BEL_LAYER_MAJOR progress ticks).' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#adv-knobs', t: 'Engine, Multi-Slot KV, cpu-share & Anti-Collision', b: 'Configure engine binary, auto/pinned GPU vision, --parallel 1–8 slots with automatic --no-cont-batching + --kv-unified + --no-cache-idle-slots, BEL_LAYER_MAJOR=1 + BEL_MTMD_KEEP_PREFILL=1, MoE VRAM cache with 0.60 CPU share, probabilistic MTP, Nice=0, and MemorySwapMax=0.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#plan-box', t: 'Live Automated Plan Preview', b: 'Shows exact flags, CUDA_VISIBLE_DEVICES ordering, entropy-guided -ot expression, KV precision, tensor-split, and safe compaction threshold.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '#log-box', t: 'Auto-Tune Decisions & Raw Router Logs', b: 'Inspect every live-VRAM deficit adjustment, OOM escalation step, and raw backend timing/event log.' },
+  { tab: 'wiz',  tabName: 'Setup Wizard Tab',  sel: '#wiz-card-hw', t: 'Pre-Flight Doctor & Crash Recovery', b: 'Checks compute_cap, NVMe vs HDD, free disk + 15 GiB buffer, build tools, and interrupted wizard_state.json recovery.' },
+  { tab: 'res',  tabName: 'Benchmark Results', sel: '#res-card', t: 'Interactive SVG Chart, Matrix & Exports', b: 'Plot custom X/Y axes, fetch optional manual Hugging Face model-card metrics, run targeted benchmarks, or export CSV/JSON.' },
+  { tab: 'ctrl', tabName: 'Control & Monitor', sel: '.mode-switch', t: 'Switch Back to Easy Mode Anytime', b: 'Return to the clean Easy Mode view whenever you want.' },
 ];
 
 let tourActive = false, tourStartTab = 'ctrl';
@@ -2687,6 +2863,30 @@ async function unfreezeProxy(){
   if(!r.ok) alert(r.error||'Unfreeze failed');
   poll(); pollMonitor();
 }
+async function setQueueMode(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({queue_mode:String(v)})}); pollMonitor(); }
+async function setWorkerGrace(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({worker_grace_s:Number(v)})}); pollMonitor(); }
+async function toggleOrchestrator(appId){
+  const cur = (window._lastMon && window._lastMon.orchestrator_app_id) || '';
+  const next = cur === appId ? '' : appId;
+  const payload = { orchestrator_app_id: next };
+  if(next && (!window._lastMon || window._lastMon.queue_mode === 'parallel')) payload.queue_mode = 'orchestrator';
+  await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  pollMonitor();
+}
+async function cancelTrace(tid, ev){
+  if(ev){ ev.stopPropagation(); ev.preventDefault(); }
+  await api('/api/traces/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:Number(tid)})});
+  pollMonitor();
+}
+async function cancelStream(appId, ev){
+  if(ev){ ev.stopPropagation(); ev.preventDefault(); }
+  await api('/api/traces/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({app_id:String(appId)})});
+  pollMonitor();
+}
+async function cancelAllQueued(){
+  await api('/api/traces/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({all_queued:true})});
+  pollMonitor();
+}
 async function toggleAutoHeal(){ const cur = !(window._lastMon && window._lastMon.auto_heal_oom === false); await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({auto_heal_oom: !cur})}); pollMonitor(); }
 async function togglePause(){ const r = await api('/api/traces/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}); const b=document.getElementById('btn-pause'); if(b) b.textContent = r.paused ? '▶ Resume Capture' : '⏸ Pause Capture'; }
 function setLogMode(m){ logMode=m; poll(); }
@@ -2787,18 +2987,22 @@ function applyRolodexTransforms(tid){
   const rng = document.querySelector(`[data-rolo-rng="${tid}"]`);
   if(rng && Number(rng.value) !== cur) rng.value = String(cur);
 }
-function renderAppCtxStrip(appCtx){
+function renderAppCtxStrip(appCtx, orchId){
   const el = document.getElementById('app-ctx-strip');
   if(!el) return;
   const list = appCtx || [];
   if(!list.length){ el.innerHTML = ''; return; }
   el.innerHTML = list.map(a => {
-    const tip = `${a.label} (${a.model || 'model'}) · Updated ${a.updated_at}. Images: ${a.n_images} (~${_fmtTok(a.est_img_tokens)} tok) + Text/Tools (~${_fmtTok(a.est_text_tokens)} tok) = Combined ~${_fmtTok(a.est_total_tokens)} tok.`;
-    return `<span class="app-ctx-chip" data-tip="${esc(tip)}">
+    const isO = orchId && orchId === a.app_id;
+    const tip = `${a.label} (stream ${a.app_id} · ${a.model || 'model'}) · Updated ${a.updated_at}. Images: ${a.n_images} (~${_fmtTok(a.est_img_tokens)} tok) + Text/Tools (~${_fmtTok(a.est_text_tokens)} tok) = Combined ~${_fmtTok(a.est_total_tokens)} tok.`;
+    const otip = isO ? 'Currently designated ★ Orchestrator (waits until all worker streams finish). Click to clear.' : 'Set this client stream as ★ Orchestrator (switches Queue Mode to Orchestrator Yield so it waits whenever any other worker stream is active).';
+    return `<span class="app-ctx-chip" data-tip="${esc(tip)}" style="${isO?'border-color:#f5b942;background:#1e1a12':''}">
       <strong style="color:#fff">${esc(a.label)}</strong>
+      <button class="orch-btn ${isO?'on':''}" onclick="toggleOrchestrator('${esc(a.app_id)}')" data-tip="${esc(otip)}">${isO?'★ Orchestrator':'☆ Orchestrator'}</button>
       <span style="color:#22d3ee">🖼 ${a.n_images} (~${_fmtTok(a.est_img_tokens)})</span>
       <span style="color:#10b981">📝 ~${_fmtTok(a.est_text_tokens)}</span>
       <span style="color:#f5b942">Σ ~${_fmtTok(a.est_total_tokens)} tok</span>
+      <button class="x-kill" onclick="cancelStream('${esc(a.app_id)}', event)" data-tip="Cancel any active or queued turn from this client stream without touching other streams.">✕</button>
     </span>`;
   }).join('');
 }
@@ -2822,8 +3026,22 @@ function renderTraces(data){
   }
   const mi = document.getElementById('c-max-img');
   if(mi && data.max_images_kept !== undefined && String(data.max_images_kept) !== mi.value && document.activeElement !== mi) mi.value = String(data.max_images_kept);
+  const qm = document.getElementById('c-qmode');
+  if(qm && data.queue_mode && qm.value !== data.queue_mode && document.activeElement !== qm) qm.value = data.queue_mode;
+  const wg = document.getElementById('c-wgrace');
+  if(wg && data.worker_grace_s !== undefined && document.activeElement !== wg){
+    wg.style.display = data.queue_mode === 'orchestrator' ? 'inline-block' : 'none';
+    const sv = String(Number(data.worker_grace_s) % 1 === 0 ? parseInt(data.worker_grace_s) : data.worker_grace_s);
+    if(Array.from(wg.options).some(o=>o.value===sv)) wg.value = sv;
+  }
+  const cq = document.getElementById('btn-cancel-q');
+  if(cq){
+    const qc = Number(data.queued_count || 0);
+    cq.style.display = qc > 0 ? 'inline-flex' : 'none';
+    cq.textContent = `✕ Cancel Queued (${qc})`;
+  }
   document.getElementById('tap-url-box').textContent = tapUrl;
-  renderAppCtxStrip(data.app_ctx);
+  renderAppCtxStrip(data.app_ctx, data.orchestrator_app_id || '');
   const bar = document.getElementById('turn-bar'), view = document.getElementById('single-view');
   const traces = data.traces || [];
   if(!traces.length){
@@ -2837,10 +3055,12 @@ function renderTraces(data){
   if(!traces.some(t=>t.id===selectedTid)) selectedTid=newest.id;
   bar.innerHTML = traces.map(t => {
     const act = t.id===selectedTid ? ' active' : '';
-    const dc = t.status==='thinking'?'think':(t.status==='prefill'||t.status==='answering'||t.status==='tool_call')?'live':(t.status==='error'||t.status==='cancelled')?'err':'ok';
+    const isLive = (t.status==='queued'||t.status==='waiting_workers'||t.status==='prefill'||t.status==='thinking'||t.status==='answering'||t.status==='tool_call');
+    const dc = t.status==='thinking'?'think':isLive?'live':(t.status==='error'||t.status==='cancelled')?'err':'ok';
     const nImg = (t.images||[]).length;
-    const tip = `Turn #${t.id} (${t.app_label||'stream'}) · ${t.status.toUpperCase()} · ${t.elapsed_s}s · ${t.n_tools} tools · ${nImg} img (~${_fmtTok(t.est_img_tokens)} tok) + Text (~${_fmtTok(t.est_text_tokens)} tok) = ~${_fmtTok(t.est_total_tokens)} tok combined. Click to inspect.`;
-    return `<button class="turn-pill${act}" data-tip="${esc(tip)}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${nImg?' · '+nImg+'🖼':''}</button>`;
+    const qLbl = t.status==='waiting_workers'?' ⏸':(t.status==='queued'?` ⏳#${t.queue_pos||''}`:'');
+    const tip = `Turn #${t.id} (${t.app_label||'stream'}) · ${t.status.toUpperCase()} · ${t.elapsed_s}s · ${t.n_tools} tools · ${nImg} img (~${_fmtTok(t.est_img_tokens)} tok) + Text (~${_fmtTok(t.est_text_tokens)} tok) = ~${_fmtTok(t.est_total_tokens)} tok combined. Click to inspect${isLive?' or click ✕ to cancel this turn':''}.`;
+    return `<span class="turn-pill${act}" data-tip="${esc(tip)}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${qLbl}${nImg?' · '+nImg+'🖼':''}${isLive?`<button class="x-kill" onclick="cancelTrace(${t.id}, event)" data-tip="Cancel ONLY turn #${t.id} (aborts prefill/thinking/queue without disturbing other slots).">✕</button>`:''}</span>`;
   }).join('');
 
   const t = traces.find(x=>x.id===selectedTid) || newest;
@@ -2850,7 +3070,7 @@ function renderTraces(data){
     el = document.createElement('div'); el.className='trace-item';
     el.innerHTML = `
       <div class="flex-between">
-        <div><strong data-r="title"></strong> <span class="badge" data-r="badge" data-tip="Current turn stage: PREFILL (reading prompt/images) → THINKING → ANSWERING / TOOL_CALL → DONE."></span> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong data-r="title"></strong> <span class="badge" data-r="badge" data-tip="Current turn stage: QUEUED / WAITING_WORKERS → PREFILL → THINKING → ANSWERING / TOOL_CALL → DONE."></span> <button class="danger" data-r="killbtn" style="display:none;padding:2px 8px;font-size:11px" data-tip="Cancel ONLY this turn immediately (aborts its active request or removes it from the queue without disturbing other slots).">✕ Cancel Turn</button> <span style="color:var(--m);font-size:12px" data-r="meta"></span></div>
         <div style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--m)" data-r="stats" data-tip="Turn elapsed time, time-to-first-token (TTFT), tool count, and speed metrics."></div>
       </div>
       <div class="ctx-meter" data-r="ctxm"></div>
@@ -2877,7 +3097,13 @@ function renderTraces(data){
   const stats = [`${t.elapsed_s}s`, t.ttft_s!=null?`TTFT ${t.ttft_s}s`:'', tm.prompt_per_second?`PP ${tm.prompt_per_second.toFixed(1)} t/s`:'', tm.predicted_per_second?`TG ${tm.predicted_per_second.toFixed(1)} t/s`:'', t.n_tools?`${t.n_tools} tools`:''].filter(Boolean).join(' · ');
 
   el.querySelector('[data-r="title"]').textContent = `#${t.id}`;
-  const bd = el.querySelector('[data-r="badge"]'); bd.className='badge '+t.status; bd.textContent=t.status;
+  const bd = el.querySelector('[data-r="badge"]'); bd.className='badge '+t.status; bd.textContent=t.status==='waiting_workers'?'WAITING WORKERS':(t.status==='queued'?`QUEUED #${t.queue_pos||''}`:t.status);
+  const kb = el.querySelector('[data-r="killbtn"]');
+  if(kb){
+    const canKill = (t.status==='queued'||t.status==='waiting_workers'||t.status==='prefill'||t.status==='thinking'||t.status==='answering'||t.status==='tool_call');
+    kb.style.display = canKill ? 'inline-flex' : 'none';
+    kb.onclick = e => cancelTrace(t.id, e);
+  }
   el.querySelector('[data-r="meta"]').textContent = `${t.started_at} · ${t.model}${t.app_label?' · '+t.app_label:''}`;
   el.querySelector('[data-r="stats"]').textContent = stats;
   const er = el.querySelector('[data-r="err"]'); er.style.display=t.error?'block':'none'; er.textContent=t.error||'';
@@ -3801,6 +4027,8 @@ class Handler(BaseHTTPRequestHandler):
             notes = kill_all_and_freeze(freeze_proxy=True, kill_agents=bool(body.get("kill_agents", True)))
             self._json({"ok": True, "frozen": True, "message": " | ".join(notes)})
         elif p == "/api/unfreeze":
+            if use_systemd():
+                subprocess.run(["systemctl", "--user", "reset-failed", SERVICE_NAME], check=False)
             TAP.set_frozen(False)
             with WORKER.lock:
                 if WORKER.phase.startswith("FROZEN"):
@@ -3829,7 +4057,25 @@ class Handler(BaseHTTPRequestHandler):
                 TAP.set_pin_loaded_model(body.get("pin_loaded_model"))
             if "auto_heal_oom" in body:
                 TAP.set_auto_heal_oom(body.get("auto_heal_oom"))
-            self._json({"ok": True, "max_images_kept": TAP.max_images_kept, "pin_loaded_model": TAP.pin_loaded_model, "auto_heal_oom": TAP.auto_heal_oom})
+            if any(k in body for k in ("queue_mode", "orchestrator_app_id", "worker_grace_s")):
+                TAP.set_queue_settings(
+                    queue_mode=body.get("queue_mode"),
+                    orchestrator_app_id=body.get("orchestrator_app_id"),
+                    worker_grace_s=body.get("worker_grace_s"),
+                )
+            self._json({
+                "ok": True, "max_images_kept": TAP.max_images_kept,
+                "pin_loaded_model": TAP.pin_loaded_model, "auto_heal_oom": TAP.auto_heal_oom,
+                "queue_mode": TAP.queue_mode, "orchestrator_app_id": TAP.orchestrator_app_id,
+                "worker_grace_s": TAP.worker_grace_s,
+            })
+        elif p == "/api/traces/cancel":
+            res = TAP.cancel_traces(
+                tid=body.get("id"),
+                app_id=body.get("app_id"),
+                all_queued=bool(body.get("all_queued", False)),
+            )
+            self._json({"ok": True, **res})
         elif p == "/api/traces/pause":
             paused = TAP.set_paused(not TAP.paused if "paused" not in body else bool(body["paused"]))
             self._json({"ok": True, "paused": paused})

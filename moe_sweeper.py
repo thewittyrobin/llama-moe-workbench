@@ -177,7 +177,7 @@ def build_cmd(binary, caps, model_path, lora_path, mmproj_path, c, topos, split_
     if c["ncmoe"] > 0:
         cmd.extend(["-ncmoe", str(c["ncmoe"])])
     if c["cache"] > 0 and caps["moe_cache"]:
-        cmd.extend(["--moe-cache-mib", str(c["cache"]), "--moe-cache-cpu-share", "0.00"])
+        cmd.extend(["--moe-cache-mib", str(c["cache"]), "--moe-cache-cpu-share", "0.60"])
     if c["pub"] > 0 and caps["prefill_ubatch"]:
         cmd.extend(["--prefill-min-tokens", "4096", "--prefill-ubatch", str(c["pub"])])
     if c["mtp"]:
