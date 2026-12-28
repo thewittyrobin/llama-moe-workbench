@@ -2137,6 +2137,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .turn-bar{display:flex;gap:6px;overflow-x:auto;padding:4px 0 8px;margin-bottom:6px;border-bottom:1px solid var(--b)}
   .turn-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-family:ui-monospace,monospace;background:var(--c2);border:1px solid var(--b);color:var(--m);cursor:pointer;white-space:nowrap}
   .turn-pill.active{background:#1e2b4a;border-color:var(--a);color:#fff}
+  .ptag{padding:1px 5px;border-radius:4px;font-size:10px;font-weight:700;letter-spacing:.2px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14)}
   .tdot{width:7px;height:7px;border-radius:50%;background:var(--m)} .tdot.live{background:var(--am)} .tdot.think{background:#5b8cff} .tdot.ok{background:var(--g)} .tdot.err{background:var(--r)}
   .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase}
   .badge.prefill{background:#3b3114;color:var(--am)} .badge.queued,.badge.waiting_workers{background:#2d1f47;color:#c4b5fd}
@@ -2987,6 +2988,19 @@ function applyRolodexTransforms(tid){
   const rng = document.querySelector(`[data-rolo-rng="${tid}"]`);
   if(rng && Number(rng.value) !== cur) rng.value = String(cur);
 }
+const _streamColors = ['#38bdf8','#34d399','#f59e0b','#c084fc','#fb7185','#2dd4bf','#a3e635','#fb923c'];
+function _streamColor(appId){
+  let h = 0; const s = String(appId || '0');
+  for(let i=0;i<s.length;i++) h = ((h<<5)-h) + s.charCodeAt(i);
+  return _streamColors[Math.abs(h) % _streamColors.length];
+}
+function _shortModel(m){
+  const s = String(m || '').trim();
+  if(!s) return '';
+  const parts = s.split(/[-_/]+/).filter(Boolean);
+  if(parts.length <= 2) return s.slice(0, 14);
+  return parts.slice(-2).join('-').slice(0, 14);
+}
 function renderAppCtxStrip(appCtx, orchId){
   const el = document.getElementById('app-ctx-strip');
   if(!el) return;
@@ -2997,7 +3011,7 @@ function renderAppCtxStrip(appCtx, orchId){
     const tip = `${a.label} (stream ${a.app_id} · ${a.model || 'model'}) · Updated ${a.updated_at}. Images: ${a.n_images} (~${_fmtTok(a.est_img_tokens)} tok) + Text/Tools (~${_fmtTok(a.est_text_tokens)} tok) = Combined ~${_fmtTok(a.est_total_tokens)} tok.`;
     const otip = isO ? 'Currently designated ★ Orchestrator (waits until all worker streams finish). Click to clear.' : 'Set this client stream as ★ Orchestrator (switches Queue Mode to Orchestrator Yield so it waits whenever any other worker stream is active).';
     return `<span class="app-ctx-chip" data-tip="${esc(tip)}" style="${isO?'border-color:#f5b942;background:#1e1a12':''}">
-      <strong style="color:#fff">${esc(a.label)}</strong>
+      <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${_streamColor(a.app_id)}"></span><strong style="color:#fff">${esc(a.label)}</strong>
       <button class="orch-btn ${isO?'on':''}" onclick="toggleOrchestrator('${esc(a.app_id)}')" data-tip="${esc(otip)}">${isO?'★ Orchestrator':'☆ Orchestrator'}</button>
       <span style="color:#22d3ee">🖼 ${a.n_images} (~${_fmtTok(a.est_img_tokens)})</span>
       <span style="color:#10b981">📝 ~${_fmtTok(a.est_text_tokens)}</span>
@@ -3059,8 +3073,12 @@ function renderTraces(data){
     const dc = t.status==='thinking'?'think':isLive?'live':(t.status==='error'||t.status==='cancelled')?'err':'ok';
     const nImg = (t.images||[]).length;
     const qLbl = t.status==='waiting_workers'?' ⏸':(t.status==='queued'?` ⏳#${t.queue_pos||''}`:'');
-    const tip = `Turn #${t.id} (${t.app_label||'stream'}) · ${t.status.toUpperCase()} · ${t.elapsed_s}s · ${t.n_tools} tools · ${nImg} img (~${_fmtTok(t.est_img_tokens)} tok) + Text (~${_fmtTok(t.est_text_tokens)} tok) = ~${_fmtTok(t.est_total_tokens)} tok combined. Click to inspect${isLive?' or click ✕ to cancel this turn':''}.`;
-    return `<span class="turn-pill${act}" data-tip="${esc(tip)}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} ${t.elapsed_s}s${qLbl}${nImg?' · '+nImg+'🖼':''}${isLive?`<button class="x-kill" onclick="cancelTrace(${t.id}, event)" data-tip="Cancel ONLY turn #${t.id} (aborts prefill/thinking/queue without disturbing other slots).">✕</button>`:''}</span>`;
+    const sc = _streamColor(t.app_id);
+    const sLbl = String(t.app_label || ('Client ' + (t.app_id||'').slice(0,4))).slice(0, 14);
+    const mShort = _shortModel(t.model);
+    const isOrch = data.orchestrator_app_id && data.orchestrator_app_id === t.app_id;
+    const tip = `Turn #${t.id} · Client: ${t.app_label||'stream'}${isOrch?' (★ Orchestrator)':''} · Model: ${t.model||'?'} · ${t.status.toUpperCase()} · ${t.elapsed_s}s · ${t.n_tools} tools · ${nImg} img (~${_fmtTok(t.est_img_tokens)} tok) + Text (~${_fmtTok(t.est_text_tokens)} tok) = ~${_fmtTok(t.est_total_tokens)} tok combined. Click to inspect${isLive?' or click ✕ to cancel this turn':''}.`;
+    return `<span class="turn-pill${act}" style="border-left:3px solid ${sc}" data-tip="${esc(tip)}" onclick="selectTurn(${t.id})"><span class="tdot ${dc}"></span>#${t.id} <span class="ptag" style="color:${sc};border-color:${sc}55">${isOrch?'★ ':''}${esc(sLbl)}${mShort?' · '+esc(mShort):''}</span> ${t.elapsed_s}s${qLbl}${nImg?' · '+nImg+'🖼':''}${isLive?`<button class="x-kill" onclick="cancelTrace(${t.id}, event)" data-tip="Cancel ONLY turn #${t.id} (aborts prefill/thinking/queue without disturbing other slots).">✕</button>`:''}</span>`;
   }).join('');
 
   const t = traces.find(x=>x.id===selectedTid) || newest;
