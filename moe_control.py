@@ -1193,14 +1193,33 @@ class ControlWorker:
                     if live and order:
                         self.log("Loaded cleanly! Free VRAM: " + ", ".join(f"GPU{idx}={live.get(idx, '?')}MiB" for idx in order))
                         f_prim = live.get(order[0], 9999)
+                        f_sec  = live.get(order[1], 9999) if len(order) >= 2 else 9999
                         if f_prim < min_free_prim and attempt < 8:
-                            if len(order) == 2 and live.get(order[1], 0) >= min_free_sec + 350 and plan["split_parts"]:
+                            if len(order) == 2 and f_sec >= min_free_sec + 350 and plan["split_parts"]:
                                 sp = plan["split_parts"]
-                                plan["split_parts"] = [round(max(2.0, sp[0] - 0.5), 2), round(sp[1] + 0.5, 2)]
+                                shift = round(max(0.35, min(1.0, ((f_sec - f_prim) / 2.0) / 1024.0 * 0.45)), 2)
+                                plan["split_parts"] = [round(max(2.0, sp[0] - shift), 2), round(sp[1] + shift, 2)]
                                 self.log(f"Primary GPU free ({f_prim} MiB) < {min_free_prim} MiB floor; shifting split -> {plan['split_parts']}.")
                                 continue
                             if self._escalate_vram(plan, f"Primary GPU free ({f_prim} MiB) < {min_free_prim} MiB floor"):
                                 continue
+                        # Universal multi-GPU VRAM auto-balancer: prevent leaving >1 GiB stranded on one GPU while the other is tight!
+                        if len(order) == 2 and len(plan.get("split_parts") or []) == 2 and attempt < 6 and split_shifts < 2:
+                            tight_vram = min(f_prim, f_sec)
+                            imbalance = abs(f_prim - f_sec)
+                            if tight_vram < 700 and imbalance >= 650:
+                                sp = plan["split_parts"]
+                                delta = round(max(0.25, min(0.90, (imbalance / 2.0) / 1024.0 * 0.42)), 2)
+                                if f_prim > f_sec and sp[1] > 2.0:
+                                    plan["split_parts"] = [round(sp[0] + delta, 2), round(max(1.5, sp[1] - delta), 2)]
+                                    split_shifts += 1
+                                    self.log(f"Auto-balancing lopsided VRAM (GPU{order[0]}={f_prim}M vs GPU{order[1]}={f_sec}M): shifting split -> {plan['split_parts']}.")
+                                    continue
+                                elif f_sec > f_prim and sp[0] > 4.0:
+                                    plan["split_parts"] = [round(max(2.0, sp[0] - delta), 2), round(sp[1] + delta, 2)]
+                                    split_shifts += 1
+                                    self.log(f"Auto-balancing lopsided VRAM (GPU{order[0]}={f_prim}M vs GPU{order[1]}={f_sec}M): shifting split -> {plan['split_parts']}.")
+                                    continue
 
                     with self.lock:
                         self.phase = "Running live inference sanity check..."
@@ -1217,6 +1236,22 @@ class ControlWorker:
                         "decode_tps": round(timings.get("predicted_per_second", 0.0), 1),
                     }
                     STATE_PATH.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+                    if TUNED_PATH.exists() and plan.get("split_parts"):
+                        try:
+                            td = json.loads(TUNED_PATH.read_text(encoding="utf-8"))
+                            keys = [f"{plan['model_id']}:{plan['ctx']}"]
+                            for cm in wiz.load_catalog().get("models", []):
+                                if cm["id"] == plan["model_id"]:
+                                    keys.extend(f"{al}:{plan['ctx']}" for al in (cm.get("aliases") or []))
+                            changed_td = False
+                            for tk in keys:
+                                if tk in td and isinstance(td[tk].get("config"), dict):
+                                    td[tk]["config"]["split_parts"] = list(plan["split_parts"])
+                                    changed_td = True
+                            if changed_td:
+                                TUNED_PATH.write_text(json.dumps(td, indent=2) + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
                     self.log(f"SUCCESS! {plan['model_id']} LIVE @ {plan['ctx']:,} ({plan['kv']}/{plan['kv_v']}) | Sanity={st['decode_tps']} t/s")
                     with self.lock:
                         self.phase = f"LIVE: {plan['model_id']} @ {plan['ctx']:,}"
