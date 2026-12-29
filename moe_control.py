@@ -1371,10 +1371,21 @@ class TapStore:
         self.queue_mode = str(CFG.get('queue_mode', 'parallel'))  # parallel | sequential | orchestrator
         self.orchestrator_app_id = str(CFG.get('orchestrator_app_id', ''))
         self.worker_grace_s = float(CFG.get('worker_grace_s', 1.5))
+        self.sticky_lease_s = float(CFG.get('sticky_lease_s', 12.0))
+        self.sticky_min_tokens = int(CFG.get('sticky_min_tokens', 16384))
+        self.aux_endpoint = str(CFG.get('aux_endpoint', '') or '').rstrip('/')
+        self.aux_model = str(CFG.get('aux_model', '') or '')
+        self.aux_max_est_tokens = int(CFG.get('aux_max_est_tokens', 12000))
         self.sched_cond = threading.Condition(self.lock)
         self.running_tids = {}     # tid -> app_id
         self.queued_tids = []      # list of (tid, app_id)
         self.last_worker_end = 0.0
+        self.last_slot_session = ""
+        self.last_slot_app = ""
+        self.last_slot_tokens = 0
+        self.last_slot_end = 0.0
+        self._backend_slots_cache = (0.0, 2)
+        self.evictions = deque(maxlen=40)
         self._pinned_cache = (0.0, None)
 
     def _store_data_url(self, url):
@@ -1436,7 +1447,7 @@ class TapStore:
             self.sched_cond.notify_all()
             return self.frozen
 
-    def set_queue_settings(self, queue_mode=None, orchestrator_app_id=None, worker_grace_s=None):
+    def set_queue_settings(self, queue_mode=None, orchestrator_app_id=None, worker_grace_s=None, sticky_lease_s=None):
         with self.sched_cond:
             if queue_mode in ("parallel", "sequential", "orchestrator"):
                 self.queue_mode = queue_mode
@@ -1444,12 +1455,37 @@ class TapStore:
                 self.orchestrator_app_id = str(orchestrator_app_id or "").strip()[:32]
             if worker_grace_s is not None:
                 self.worker_grace_s = max(0.0, min(15.0, float(worker_grace_s)))
+            if sticky_lease_s is not None:
+                self.sticky_lease_s = max(0.0, min(60.0, float(sticky_lease_s)))
             self.sched_cond.notify_all()
             return {
                 "queue_mode": self.queue_mode,
                 "orchestrator_app_id": self.orchestrator_app_id,
                 "worker_grace_s": self.worker_grace_s,
+                "sticky_lease_s": self.sticky_lease_s,
             }
+
+    def get_backend_slot_count(self):
+        with self.lock:
+            ts, cnt = self._backend_slots_cache
+        now = time.monotonic()
+        if now - ts < 5.0:
+            return cnt
+        slots = get_child_slots()
+        cnt = max(1, len(slots)) if slots else 2
+        with self.lock:
+            self._backend_slots_cache = (now, cnt)
+        return cnt
+
+    def should_route_aux(self, session_id, est_total_tokens):
+        if not self.aux_endpoint:
+            return False
+        if est_total_tokens > self.aux_max_est_tokens:
+            return False
+        with self.lock:
+            if self.last_slot_tokens >= self.sticky_min_tokens and session_id and session_id != self.last_slot_session:
+                return True
+        return False
 
     def register_conn(self, conn, tid=None):
         if conn is not None:
@@ -1512,60 +1548,104 @@ class TapStore:
             self._shutdown_conn(c)
         return {"cancelled": max(n_marked, len(to_close)), "sockets_closed": len(to_close)}
 
-    def acquire_turn(self, tid, app_id):
-        """Universal turn scheduler: parallel, strict sequential FIFO, or orchestrator-yields-to-workers."""
+    def acquire_turn(self, tid, app_id, session_id="", est_tokens=0):
+        """Universal turn scheduler: single-slot auto-serialization, sticky deep-cache lease, same-session coalescing, FIFO, or Orchestrator Yield."""
         if tid is None:
             return True, ""
         cancel_ev = threading.Event()
+        to_close = []
         with self.sched_cond:
             self.cancel_by_tid[tid] = cancel_ev
-            if self.queue_mode == "parallel" and not self.frozen:
+            n_slots = self.get_backend_slot_count()
+            eff_mode = "sequential" if (self.queue_mode == "parallel" and n_slots == 1) else self.queue_mode
+
+            # Coalesce superseded queued turns from the exact same session_id (prevents back-to-back identical-offset rollbacks!)
+            if n_slots == 1 and session_id:
+                for qt, qa in list(self.queued_tids):
+                    qrec = self.by_id.get(qt)
+                    if qrec and qrec.get("session_id") == session_id:
+                        qev = self.cancel_by_tid.get(qt)
+                        if qev is not None:
+                            qev.set()
+                        qrec["status"] = "cancelled"
+                        qrec["error"] = "Coalesced (superseded by newer turn from same session)"
+                        qrec["queue_pos"] = 0
+                        self.queued_tids = [(x, y) for x, y in self.queued_tids if x != qt]
+
+            if eff_mode == "parallel" and not self.frozen:
                 self.running_tids[tid] = app_id
                 return True, ""
+
             self.queued_tids.append((tid, app_id))
             try:
                 while True:
                     if cancel_ev.is_set():
-                        return False, "Cancelled by user"
+                        return False, "Cancelled / coalesced"
                     if self.frozen:
                         return False, "Router is frozen"
-                    mode = self.queue_mode
-                    if mode == "parallel":
-                        break
-                    if mode == "sequential":
-                        if not self.running_tids and self.queued_tids and self.queued_tids[0][0] == tid:
+
+                    # Sticky deep-cache lease on single-slot backends: protect active >=16K Slot 0 cache from short unrelated hops
+                    lease_rem = 0.0
+                    if n_slots == 1 and self.sticky_lease_s > 0 and self.last_slot_tokens >= self.sticky_min_tokens:
+                        if session_id and self.last_slot_session and session_id != self.last_slot_session:
+                            lease_rem = (self.last_slot_end + self.sticky_lease_s) - time.monotonic()
+                            # Skip waiting if another same-session turn is already queued (it goes next!)
+                            same_sess_waiting = any((self.by_id.get(qt) or {}).get("session_id") == self.last_slot_session for qt, _ in self.queued_tids)
+                            if same_sess_waiting:
+                                lease_rem = max(lease_rem, 0.5)
+
+                    if eff_mode == "sequential":
+                        # Prioritize queued turn matching the warm Slot 0 session if single-slot!
+                        next_tid = self.queued_tids[0][0] if self.queued_tids else tid
+                        if n_slots == 1 and self.last_slot_session and self.last_slot_tokens >= self.sticky_min_tokens:
+                            hit = next((qt for qt, _ in self.queued_tids if (self.by_id.get(qt) or {}).get("session_id") == self.last_slot_session), None)
+                            if hit is not None:
+                                next_tid = hit
+                        if not self.running_tids and next_tid == tid and lease_rem <= 0.0:
                             break
                         pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
                         rec = self.by_id.get(tid)
                         if rec:
-                            rec["status"] = "queued"
+                            rec["status"] = "waiting_workers" if lease_rem > 0 else "queued"
                             rec["queue_pos"] = pos
-                        self.sched_cond.wait(timeout=0.5)
+                        self.sched_cond.wait(timeout=min(0.5, max(0.05, lease_rem)) if lease_rem > 0 else 0.5)
                         continue
+
                     orch = self.orchestrator_app_id
                     is_orch = bool(orch) and (app_id == orch)
                     if not is_orch:
                         first_worker = next((qt for qt, qa in self.queued_tids if (not orch) or (qa != orch)), None)
-                        if not self.running_tids and first_worker == tid:
+                        if not self.running_tids and first_worker == tid and lease_rem <= 0.0:
                             break
                         pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
                         rec = self.by_id.get(tid)
                         if rec:
-                            rec["status"] = "queued"
+                            rec["status"] = "waiting_workers" if lease_rem > 0 else "queued"
                             rec["queue_pos"] = pos
-                        self.sched_cond.wait(timeout=0.5)
+                        self.sched_cond.wait(timeout=min(0.5, max(0.05, lease_rem)) if lease_rem > 0 else 0.5)
                     else:
                         any_worker_q = any(qa != orch for _, qa in self.queued_tids)
                         first_orch = next((qt for qt, qa in self.queued_tids if qa == orch), None)
                         grace_rem = (self.last_worker_end + self.worker_grace_s) - time.monotonic() if self.last_worker_end > 0 else 0.0
-                        if not self.running_tids and not any_worker_q and first_orch == tid and grace_rem <= 0.0:
+                        wait_rem = max(grace_rem, lease_rem)
+                        if not self.running_tids and not any_worker_q and first_orch == tid and wait_rem <= 0.0:
                             break
                         pos = next((i + 1 for i, (qt, _) in enumerate(self.queued_tids) if qt == tid), 1)
                         rec = self.by_id.get(tid)
                         if rec:
-                            rec["status"] = "waiting_workers" if (any_worker_q or any(a != orch for a in self.running_tids.values()) or grace_rem > 0) else "queued"
+                            rec["status"] = "waiting_workers" if (any_worker_q or any(a != orch for a in self.running_tids.values()) or wait_rem > 0) else "queued"
                             rec["queue_pos"] = pos
-                        self.sched_cond.wait(timeout=min(0.5, max(0.05, grace_rem)) if grace_rem > 0 else 0.5)
+                        self.sched_cond.wait(timeout=min(0.5, max(0.05, wait_rem)) if wait_rem > 0 else 0.5)
+
+                # Cache-eviction telemetry when displacing a deep warm session on single-slot backend
+                if n_slots == 1 and self.last_slot_tokens >= self.sticky_min_tokens and session_id and self.last_slot_session and session_id != self.last_slot_session:
+                    note = f"Evicted {self.last_slot_tokens//1000}K ({self.last_slot_app}/{self.last_slot_session} -> {app_id}/{session_id})"
+                    ev_rec = {"at": datetime.datetime.now().strftime("%H:%M:%S"), "tid": tid, "prev_app": self.last_slot_app, "prev_session": self.last_slot_session, "prev_tokens": self.last_slot_tokens, "new_app": app_id, "new_session": session_id, "note": note}
+                    self.evictions.append(ev_rec)
+                    rec = self.by_id.get(tid)
+                    if rec:
+                        rec["evicted_note"] = note
+
                 self.running_tids[tid] = app_id
                 rec = self.by_id.get(tid)
                 if rec:
@@ -1584,28 +1664,20 @@ class TapStore:
             self.queued_tids = [(qt, qa) for qt, qa in self.queued_tids if qt != tid]
             self.cancel_by_tid.pop(tid, None)
             self.conn_by_tid.pop(tid, None)
+            rec = self.by_id.get(tid)
+            if was_running and rec:
+                tm = rec.get("timings") or {}
+                tot_tok = int(tm.get("cache_n") or 0) + int(tm.get("prompt_n") or 0)
+                if tot_tok <= 0:
+                    tot_tok = int(rec.get("est_total_tokens") or 0)
+                if not rec.get("routed_aux"):
+                    self.last_slot_session = rec.get("session_id") or ""
+                    self.last_slot_app = app_id
+                    self.last_slot_tokens = tot_tok
+                    self.last_slot_end = time.monotonic()
             if was_running and self.orchestrator_app_id and app_id and app_id != self.orchestrator_app_id:
                 self.last_worker_end = time.monotonic()
             self.sched_cond.notify_all()
-
-    def abort_all_connections(self):
-        with self.lock:
-            conns = list(self.active_conns)
-            self.active_conns.clear()
-        aborted = 0
-        for c in conns:
-            try:
-                sock = getattr(c, "sock", None)
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except Exception:
-                        pass
-                c.close()
-                aborted += 1
-            except Exception:
-                pass
-        return aborted
 
     def mark_healed(self, tid, msg="Auto-healed VRAM for live host state"):
         with self.lock:
@@ -1739,6 +1811,8 @@ class TapStore:
         # Fingerprint app/KV stream by first non-empty system/user prefix
         prefix_raw = (parsed[0]["text"][:400] if parsed else "") + "|" + str(len(tools_obj))
         app_id = hashlib.sha1(prefix_raw.encode("utf-8", errors="ignore")).hexdigest()[:6]
+        first_user_txt = next((p_item["text"][:600] for p_item in parsed if p_item.get("role") == "user" and p_item.get("text")), "")
+        session_id = hashlib.sha1((app_id + "|" + first_user_txt).encode("utf-8", errors="ignore")).hexdigest()[:6]
         hint = re.sub(r"[^A-Za-z0-9._ /-]+", "", str(client_hint or "")).strip()[:28]
         if hint:
             app_lbl = hint
@@ -1758,7 +1832,7 @@ class TapStore:
             "trimmed_images": int(trimmed_images or 0),
             "rerouted_from": str(rerouted_from or ""),
             "auto_healed": False, "heal_note": "", "queue_pos": 0,
-            "app_id": app_id, "app_label": app_lbl,
+            "app_id": app_id, "session_id": session_id, "app_label": app_lbl, "evicted_note": "", "routed_aux": False,
             "reasoning": "", "content": "", "tool_calls": {}, "timings": {}, "error": "",
         }
         with self.lock:
@@ -1860,7 +1934,7 @@ class TapStore:
                 c.pop("_in_think", None)
                 c["tool_calls"] = [v for _, v in sorted(r["tool_calls"].items())]
                 out.append(c)
-            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "frozen": self.frozen, "queue_mode": self.queue_mode, "orchestrator_app_id": self.orchestrator_app_id, "worker_grace_s": self.worker_grace_s, "queued_count": len(self.queued_tids), "running_count": len(self.running_tids), "app_ctx": list(self.app_ctx.values()), "traces": out}
+            return {"tap_url": f"http://{ROUTER_HOST}:{TAP_PORT}/v1", "active_count": self.active_count, "paused": self.paused, "max_images_kept": self.max_images_kept, "pin_loaded_model": self.pin_loaded_model, "auto_heal_oom": self.auto_heal_oom, "frozen": self.frozen, "queue_mode": self.queue_mode, "orchestrator_app_id": self.orchestrator_app_id, "worker_grace_s": self.worker_grace_s, "sticky_lease_s": self.sticky_lease_s, "backend_slots": self._backend_slots_cache[1], "evictions": list(self.evictions)[-10:], "queued_count": len(self.queued_tids), "running_count": len(self.running_tids), "app_ctx": list(self.app_ctx.values()), "traces": out}
 
 
 TAP = TapStore()
@@ -1980,14 +2054,32 @@ class TapProxyHandler(BaseHTTPRequestHandler):
             hdrs["Content-Length"] = str(len(send_body))
 
         conn = None
-        trace_app_id = ""
+        trace_app_id, trace_session_id, trace_est_tok = "", "", 0
         if tid is not None:
             with TAP.lock:
-                trace_app_id = (TAP.by_id.get(tid) or {}).get("app_id", "")
+                _r = TAP.by_id.get(tid) or {}
+                trace_app_id = _r.get("app_id", "")
+                trace_session_id = _r.get("session_id", "")
+                trace_est_tok = int(_r.get("est_total_tokens") or 0)
         turn_acquired = False
+        up_host, up_port, up_path = ROUTER_HOST, ROUTER_PORT, self.path
+        routed_aux = False
+        if is_chat and tid is not None and TAP.should_route_aux(trace_session_id, trace_est_tok):
+            au = urlparse(TAP.aux_endpoint)
+            if au.hostname and au.port:
+                up_host, up_port = au.hostname, au.port
+                routed_aux = True
+                if TAP.aux_model and "req_obj" in locals():
+                    aux_req = dict(req_obj); aux_req["model"] = TAP.aux_model
+                    if upgraded: aux_req["stream"] = True
+                    send_body = json.dumps(aux_req).encode("utf-8")
+                    hdrs["Content-Length"] = str(len(send_body))
+                with TAP.lock:
+                    if tid in TAP.by_id:
+                        TAP.by_id[tid]["routed_aux"] = True
         try:
-            if is_chat and tid is not None:
-                ok_turn, turn_reason = TAP.acquire_turn(tid, trace_app_id)
+            if is_chat and tid is not None and not routed_aux:
+                ok_turn, turn_reason = TAP.acquire_turn(tid, trace_app_id, trace_session_id, trace_est_tok)
                 if not ok_turn:
                     TAP.finish_trace(tid, "cancelled", turn_reason)
                     self._reject(503, turn_reason)
@@ -1995,9 +2087,9 @@ class TapProxyHandler(BaseHTTPRequestHandler):
                 turn_acquired = True
 
             def _open_upstream():
-                c = http.client.HTTPConnection(ROUTER_HOST, ROUTER_PORT, timeout=600)
+                c = http.client.HTTPConnection(up_host, up_port, timeout=600)
                 TAP.register_conn(c, tid)
-                c.request(self.command, self.path, body=send_body if send_body else None, headers=hdrs)
+                c.request(self.command, up_path, body=send_body if send_body else None, headers=hdrs)
                 return c, c.getresponse()
 
             def _is_oom_or_load_fail(status_code, err_bytes):
@@ -2351,6 +2443,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <select id="c-max-img" onchange="setMaxImages(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Tap Proxy Screenshot Trimmer: keeps only the newest N screenshots in conversation history so agent loops never snowball 50+ old images into a 20-minute prefill. Set All to disable."><option value="4" selected>Keep: Last 4 img</option><option value="6">Keep: Last 6 img</option><option value="2">Keep: Last 2 img</option><option value="1">Keep: Last 1 img</option><option value="0">Keep: All img (off)</option></select>
         <select id="c-qmode" onchange="setQueueMode(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Multi-Agent Scheduling Mode: Parallel lets multiple clients run simultaneously; Sequential (FIFO) runs strictly 1 request at a time; Orchestrator Yield holds your chosen ★ Orchestrator stream until all worker streams finish."><option value="parallel">Queue: Parallel</option><option value="sequential">Queue: Sequential (1 at a time)</option><option value="orchestrator">Queue: Orchestrator Yield</option></select>
         <select id="c-wgrace" class="adv-only" onchange="setWorkerGrace(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Worker Grace Window (Orchestrator Yield mode): brief pause after a worker finishes before handing the turn back to the ★ Orchestrator, so multi-step worker loops do not get interrupted mid-action."><option value="0">Grace: 0s</option><option value="1.5" selected>Grace: 1.5s</option><option value="3">Grace: 3s</option><option value="5">Grace: 5s</option></select>
+        <select id="c-lease" class="adv-only" onchange="setStickyLease(this.value)" style="width:auto;padding:5px 7px;font-size:11.5px;border-radius:7px" data-tip="Sticky Deep-Cache Lease (single-slot backends): protects a warm >=16K conversation slot for N seconds after each turn so short unrelated sessions do not immediately evict it."><option value="0">Lease: Off</option><option value="6">Lease: 6s</option><option value="12" selected>Lease: 12s</option><option value="20">Lease: 20s</option></select>
         <button class="adv-only" id="btn-cancel-q" onclick="cancelAllQueued()" style="display:none" data-tip="Cancel every turn currently waiting in the Tap Proxy queue without interrupting the turn actively running on the GPU.">✕ Cancel Queued</button>
         <button id="btn-auto-heal" class="active" onclick="toggleAutoHeal()" data-tip="Autonomous OOM Self-Healing: if another GPU process (app, game, or browser) is using VRAM and causes a load OOM or offline error on a client request, automatically probes live GPU headroom, adapts cache/offload, reloads the model, and transparently retries the request.">🩹 Auto-Heal: ON</button>
         <button id="btn-pin-model" class="active" onclick="togglePinModel()" data-tip="Anti-Ping-Pong Lock (recommended with --models-max 1): if a tool, subagent, or old session requests a different model while one is already loaded in VRAM, transparently route it to the loaded model instead of triggering a 19s LRU eviction and wiping your KV cache.">🔒 Pin Model: ON</button>
@@ -2923,6 +3016,7 @@ async function unfreezeProxy(){
   poll(); pollMonitor();
 }
 async function setQueueMode(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({queue_mode:String(v)})}); pollMonitor(); }
+async function setStickyLease(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sticky_lease_s:Number(v)})}); pollMonitor(); }
 async function setWorkerGrace(v){ await api('/api/traces/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({worker_grace_s:Number(v)})}); pollMonitor(); }
 async function toggleOrchestrator(appId){
   const cur = (window._lastMon && window._lastMon.orchestrator_app_id) || '';
@@ -3196,7 +3290,7 @@ function renderTraces(data){
     <span class="ctx-bar" data-tip="Cyan = Images (${imgPct}%) · Green = Text & Tools (${txtPct}%)"><span class="seg-img" style="width:${imgPct}%"></span><span class="seg-txt" style="width:${txtPct}%"></span></span>
     <span style="color:#22d3ee" data-tip="Estimated image token footprint (${ims.length} screenshots attached).">🖼 ${ims.length} img (~${_fmtTok(imgTok)} tok · ${imgPct}%)</span>
     <span style="color:#10b981" data-tip="Estimated text + tool schema token footprint.">📝 Text (~${_fmtTok(txtTok)} tok · ${txtPct}%)</span>
-    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}${t.rerouted_from?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="Anti-Ping-Pong Lock prevented an LRU eviction: rerouted incoming model request to the already-loaded VRAM model.">🔒 Pinned: ${esc(t.rerouted_from)} → ${esc(t.model)}</span>`:''}${t.auto_healed?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="${esc(t.heal_note||'Automatically adapted VRAM to live host load and retried cleanly.')}">🩹 Auto-Healed VRAM</span>`:''}`;
+    <span style="color:#f5b942;font-weight:700" data-tip="Combined estimated prompt tokens sent on this turn.">Σ Combined (~${_fmtTok(imgTok + txtTok)} tok)</span>${t.trimmed_images>0?`<span class="spd-tag" style="background:#3b2f12;color:#f5b942;border:1px solid #755e1c" data-tip="Older historical screenshots replaced with a short text placeholder by the Tap Proxy before forwarding to the model, keeping only the newest screenshots intact.">✂ ${t.trimmed_images} old img omitted</span>`:''}${t.rerouted_from?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="Anti-Ping-Pong Lock prevented an LRU eviction: rerouted incoming model request to the already-loaded VRAM model.">🔒 Pinned: ${esc(t.rerouted_from)} → ${esc(t.model)}</span>`:''}${t.auto_healed?`<span class="spd-tag" style="background:#143628;color:#34d399;border:1px solid #10b981" data-tip="${esc(t.heal_note||'Automatically adapted VRAM to live host load and retried cleanly.')}">🩹 Auto-Healed VRAM</span>`:''}${t.evicted_note?`<span class="spd-tag" style="background:#461919;color:#fca5a5;border:1px solid #ef5350" data-tip="${esc(t.evicted_note)}">⚠ ${esc(t.evicted_note.slice(0,36))}</span>`:''}${t.routed_aux?`<span class="spd-tag" style="background:#1e2854;color:#93c5fd;border:1px solid #3b82f6" data-tip="Routed to configured auxiliary endpoint to preserve the primary deep-context KV cache.">↪ Aux</span>`:''}`;
 
   // Compact 3D Rolodex / Cover-Flow Carousel OR Exploded Grid View
   const mw = el.querySelector('[data-r="media-wrap"]');
@@ -4177,17 +4271,18 @@ class Handler(BaseHTTPRequestHandler):
                 TAP.set_pin_loaded_model(body.get("pin_loaded_model"))
             if "auto_heal_oom" in body:
                 TAP.set_auto_heal_oom(body.get("auto_heal_oom"))
-            if any(k in body for k in ("queue_mode", "orchestrator_app_id", "worker_grace_s")):
+            if any(k in body for k in ("queue_mode", "orchestrator_app_id", "worker_grace_s", "sticky_lease_s")):
                 TAP.set_queue_settings(
                     queue_mode=body.get("queue_mode"),
                     orchestrator_app_id=body.get("orchestrator_app_id"),
                     worker_grace_s=body.get("worker_grace_s"),
+                    sticky_lease_s=body.get("sticky_lease_s"),
                 )
             self._json({
                 "ok": True, "max_images_kept": TAP.max_images_kept,
                 "pin_loaded_model": TAP.pin_loaded_model, "auto_heal_oom": TAP.auto_heal_oom,
                 "queue_mode": TAP.queue_mode, "orchestrator_app_id": TAP.orchestrator_app_id,
-                "worker_grace_s": TAP.worker_grace_s,
+                "worker_grace_s": TAP.worker_grace_s, "sticky_lease_s": TAP.sticky_lease_s,
             })
         elif p == "/api/traces/cancel":
             res = TAP.cancel_traces(
