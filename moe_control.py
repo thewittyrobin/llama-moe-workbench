@@ -1350,7 +1350,7 @@ HOP_BY_HOP = {
 
 class TapStore:
     def __init__(self, max_traces=30, max_images=260):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.traces = deque(maxlen=max_traces)
         self.by_id = {}
         self.images = {}
@@ -1554,9 +1554,9 @@ class TapStore:
             return True, ""
         cancel_ev = threading.Event()
         to_close = []
+        n_slots = self.get_backend_slot_count()
         with self.sched_cond:
             self.cancel_by_tid[tid] = cancel_ev
-            n_slots = self.get_backend_slot_count()
             eff_mode = "sequential" if (self.queue_mode == "parallel" and n_slots == 1) else self.queue_mode
 
             # Coalesce superseded queued turns from the exact same session_id (prevents back-to-back identical-offset rollbacks!)
