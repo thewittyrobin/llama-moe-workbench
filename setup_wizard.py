@@ -960,7 +960,7 @@ class SingleBenchRunner:
             if plan.get("cache_mib", 0) > 0 and plan.get("caps", {}).get("moe_cache"):
                 cmd.extend(["--moe-cache-mib", str(plan["cache_mib"]), "--moe-cache-cpu-share", "0.60"])
             if plan.get("pub", 0) > 0 and plan.get("caps", {}).get("prefill_ubatch"):
-                cmd.extend(["--prefill-min-tokens", "4096", "--prefill-ubatch", str(plan["pub"])])
+                cmd.extend(["--prefill-min-tokens", "1024", "--prefill-ubatch", str(plan["pub"])])
             if plan.get("kv_host_mib", 0) > 0 and plan.get("caps", {}).get("kv_host"):
                 cmd.extend(["--kv-host-mib", str(plan["kv_host_mib"]), "--kv-hot-mib", "96", "--cache-ram", "0"])
                 if plan.get("caps", {}).get("fit"):

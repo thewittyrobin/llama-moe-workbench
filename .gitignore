@@ -14,3 +14,5 @@ sweep_results.csv
 sweep_results.json
 tuned_tiers.json
 wizard_state.json
+
+proxy_settings.json

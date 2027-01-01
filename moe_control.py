@@ -45,6 +45,7 @@ ROOT_DIR = Path(__file__).resolve().parent
 SNAPSHOT_DIR = ROOT_DIR / "snapshots"
 TUNED_PATH = ROOT_DIR / "tuned_tiers.json"
 STATE_PATH = ROOT_DIR / "control_state.json"
+PROXY_SETTINGS_PATH = ROOT_DIR / "proxy_settings.json"
 
 CFG = hw.load_config()
 INI_PATH = Path(hw.expand(CFG["ini_path"]))
@@ -774,7 +775,7 @@ def write_plan_files(plan):
         m_upd["moe-cache-mib"] = str(plan["cache_mib"]); m_rem.discard("moe-cache-mib")
         m_upd["moe-cache-cpu-share"] = "0.60"; m_rem.discard("moe-cache-cpu-share")
     if plan["pub"] > 0 and plan["caps"]["prefill_ubatch"]:
-        m_upd["prefill-min-tokens"] = "4096"; m_rem.discard("prefill-min-tokens")
+        m_upd["prefill-min-tokens"] = "1024"; m_rem.discard("prefill-min-tokens")
         m_upd["prefill-ubatch"] = str(plan["pub"]); m_rem.discard("prefill-ubatch")
     if plan["kv_host_mib"] > 0 and plan["caps"]["kv_host"]:
         m_upd["kv-host-mib"] = str(plan["kv_host_mib"]); m_rem.discard("kv-host-mib")
@@ -1368,7 +1369,7 @@ class TapStore:
         self.active_conns = set()
         self.conn_by_tid = {}
         self.cancel_by_tid = {}
-        self.queue_mode = str(CFG.get('queue_mode', 'parallel'))  # parallel | sequential | orchestrator
+        self.queue_mode = str(CFG.get('queue_mode', 'sequential'))  # parallel | sequential | orchestrator
         self.orchestrator_app_id = str(CFG.get('orchestrator_app_id', ''))
         self.worker_grace_s = float(CFG.get('worker_grace_s', 1.5))
         self.sticky_lease_s = float(CFG.get('sticky_lease_s', 12.0))
@@ -1387,6 +1388,50 @@ class TapStore:
         self._backend_slots_cache = (0.0, 2)
         self.evictions = deque(maxlen=40)
         self._pinned_cache = (0.0, None)
+        self._load_persisted_settings()
+
+    def _load_persisted_settings(self):
+        if not PROXY_SETTINGS_PATH.exists():
+            return
+        try:
+            s = json.loads(PROXY_SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(s, dict):
+                if s.get("queue_mode") in ("parallel", "sequential", "orchestrator"):
+                    self.queue_mode = s["queue_mode"]
+                if "orchestrator_app_id" in s:
+                    self.orchestrator_app_id = str(s["orchestrator_app_id"] or "").strip()[:32]
+                if "worker_grace_s" in s:
+                    self.worker_grace_s = max(0.0, min(15.0, float(s["worker_grace_s"])))
+                if "sticky_lease_s" in s:
+                    self.sticky_lease_s = max(0.0, min(60.0, float(s["sticky_lease_s"])))
+                if "pin_loaded_model" in s:
+                    self.pin_loaded_model = bool(s["pin_loaded_model"])
+                if "auto_heal_oom" in s:
+                    self.auto_heal_oom = bool(s["auto_heal_oom"])
+                if "max_images_kept" in s:
+                    v = int(s["max_images_kept"])
+                    self.max_images_kept = 0 if v <= 0 else min(100, v)
+        except Exception:
+            pass
+
+    def save_persisted_settings(self):
+        with self.lock:
+            obj = {
+                "queue_mode": self.queue_mode,
+                "orchestrator_app_id": self.orchestrator_app_id,
+                "worker_grace_s": self.worker_grace_s,
+                "sticky_lease_s": self.sticky_lease_s,
+                "pin_loaded_model": self.pin_loaded_model,
+                "auto_heal_oom": self.auto_heal_oom,
+                "max_images_kept": self.max_images_kept,
+            }
+        try:
+            tmp = PROXY_SETTINGS_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, PROXY_SETTINGS_PATH)
+        except Exception:
+            pass
 
     def _store_data_url(self, url):
         if not isinstance(url, str):
@@ -3200,6 +3245,11 @@ function renderTraces(data){
     const sv = String(Number(data.worker_grace_s) % 1 === 0 ? parseInt(data.worker_grace_s) : data.worker_grace_s);
     if(Array.from(wg.options).some(o=>o.value===sv)) wg.value = sv;
   }
+  const cl = document.getElementById('c-lease');
+  if(cl && data.sticky_lease_s !== undefined && document.activeElement !== cl){
+    const lv = String(parseInt(Number(data.sticky_lease_s)));
+    if(Array.from(cl.options).some(o=>o.value===lv)) cl.value = lv;
+  }
   const cq = document.getElementById('btn-cancel-q');
   if(cq){
     const qc = Number(data.queued_count || 0);
@@ -4278,6 +4328,7 @@ class Handler(BaseHTTPRequestHandler):
                     worker_grace_s=body.get("worker_grace_s"),
                     sticky_lease_s=body.get("sticky_lease_s"),
                 )
+            TAP.save_persisted_settings()
             self._json({
                 "ok": True, "max_images_kept": TAP.max_images_kept,
                 "pin_loaded_model": TAP.pin_loaded_model, "auto_heal_oom": TAP.auto_heal_oom,
